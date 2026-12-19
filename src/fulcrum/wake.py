@@ -1,6 +1,7 @@
 """Durable broker-owned wake delivery."""
 
 import http.client
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,14 +9,16 @@ import socket
 import sqlite3
 import threading
 import time
+from time import monotonic as _monotonic
 
 from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
-from fulcrum.bus import SESSION_UUID, broker_wake_target, encode
+from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
 from fulcrum.storage import StorageLayout, write_private_text
 
 RETRY_DELAYS = (15, 60)
 ACK_WARNING_SECONDS = 120
+SAFETY_RESCAN_SECONDS = 300.0
 BRIDGE = os.environ.get("FULCRUM_AGY_SOCKET")
 
 
@@ -96,6 +99,31 @@ class WakeQueue:
         self.codex_slot = threading.Lock()
         self.path = bus.root / "wake-dispatch.json"
         self.active = set()
+        self._settled_box_cache = {}
+
+    def _box_fingerprint(self, target):
+        try:
+            rt, sid = parse_address(target)
+        except ValueError:
+            return None
+        box = self.bus.layout.inbox_dir / rt / sid
+        try:
+            with os.scandir(box) as entries:
+                items = []
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return None
+                    items.append((entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+        except FileNotFoundError:
+            return ()
+        except OSError:
+            return None
+        items.sort()
+        return tuple(items)
 
     def dispatch_notice(self, target, sender, message_id):
         if target.startswith("agy:"):
@@ -229,7 +257,22 @@ class WakeQueue:
         except sqlite3.Error as exc:
             print(json.dumps(dict(event="broker_wake_recovery_error", error=type(exc).__name__)), flush=True)
             return
-        for target in sorted(self.bus.peers()):
+        peers = self.bus.peers()
+        peers_digest = hashlib.sha256(
+            json.dumps(sorted(peers.items()), separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        retry_targets = {
+            entry["to"]
+            for entry in live.values()
+            if entry.get("status") == "retry" and isinstance(entry.get("to"), str)
+        }
+        # Prune revoked/removed peers from the settled cache so memory stays bounded.
+        if self._settled_box_cache:
+            for cached_target in [t for t in self._settled_box_cache if t not in peers]:
+                self._settled_box_cache.pop(cached_target, None)
+        now_mono = _monotonic()
+        use_peers_arg = bool(getattr(self.bus, "_supports_peers_arg", False))
+        for target in sorted(peers):
             if not broker_wake_target(target):
                 continue
             try:
@@ -237,21 +280,49 @@ class WakeQueue:
                     continue
             except ValueError:
                 pass
+            has_retry = target in retry_targets
+            box_fp = self._box_fingerprint(target)
+            if not has_retry and box_fp is not None:
+                cached = self._settled_box_cache.get(target)
+                if cached is not None:
+                    cached_digest, cached_fp, cached_at = cached
+                    if cached_digest == peers_digest and cached_fp == box_fp and (now_mono - cached_at) < SAFETY_RESCAN_SECONDS:
+                        continue
+            if box_fp == () and not has_retry:
+                self._settled_box_cache[target] = (peers_digest, (), now_mono)
+                continue
             try:
                 with self.bus.layout.transaction(self.bus.root):
-                    if target not in self.bus.peers():
+                    cur_peers = self.bus.peers()
+                    if target not in cur_peers:
+                        self._settled_box_cache.pop(target, None)
                         continue
-                    messages = self.bus.read(target)
+                    cur_digest = (
+                        peers_digest
+                        if cur_peers == peers
+                        else hashlib.sha256(
+                            json.dumps(sorted(cur_peers.items()), separators=(",", ":")).encode("utf-8")
+                        ).hexdigest()
+                    )
+                    messages = self.bus.read(target, _peers=cur_peers) if use_peers_arg else self.bus.read(target)
                 handled = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in messages])
+                pending_left = False
                 for msg in messages:
                     if msg["message_id"] in handled:
                         continue
                     if msg.get("wake_owner") == "broker":
-                        _, attempted = self.attempt(target, msg["message_id"])
+                        status, attempted = self.attempt(target, msg["message_id"])
                         dispatched += attempted
+                        if status == "retry":
+                            pending_left = True
                         if dispatched >= 8:
                             return
+                if not pending_left and not has_retry and box_fp is not None:
+                    self._settled_box_cache[target] = (cur_digest, box_fp, _monotonic())
+                else:
+                    self._settled_box_cache.pop(target, None)
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                self._settled_box_cache.pop(target, None)
                 print(
                     json.dumps(dict(event="broker_wake_peer_error", to=target, error=type(exc).__name__)),
                     flush=True,

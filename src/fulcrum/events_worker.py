@@ -175,8 +175,9 @@ def main(argv: list[str] | None = None) -> int:
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)
         try:
+            skip_cache: dict[str, tuple[int, int, int, int, tuple[int, int, int, int] | None, str]] = {}
             while not stop.is_set():
-                recover_signed_inbox(bus, disp)
+                recover_signed_inbox(bus, disp, skip_cache=skip_cache)
                 while not stop.is_set() and disp.run_once(worker_id=f"events-{os.getpid()}", max_batch=64) > 0:
                     pass
                 if args.once or stop.is_set():
