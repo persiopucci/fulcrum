@@ -1,3 +1,8 @@
+# Fulcrum 0.4.1
+
+- Add bounded idle recovery skip caches in `WakeQueue.recover()` (`src/fulcrum/wake.py`, `src/fulcrum/bus.py`) and `recover_signed_inbox()` (`src/fulcrum/broker_events.py`, `src/fulcrum/events_worker.py`) to avoid repeated inbox reads and Ed25519 verification when nothing has changed.
+- Invalidate cache entries on inbox entry `(mtime_ns, ctime_ns, size, ino)` changes, `peers_digest` changes, and external ACK receipt changes, backed by a 5-minute safety rescan (`tests/test_h026_cpu_cache.py`).
+
 # Fulcrum 0.4.0
 
 - Add optional, off-by-default out-of-process local triage (`fulcrum.triage`, `fulcrum.triage_arc`, and `fulcrum.triage_worker`) with `off`, `observe`, and opt-in `suggest` modes, automatic fail-closed circuit breaking, zero bus delivery or revocation authority, and zero persistence of message text or embeddings.

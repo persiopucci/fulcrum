@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-agents"
-version = "0.4.0"
+version = "0.4.1"
 description = "Lightweight, self-healing multi-provider coordination for AI coding agents across CLI and GUI clients."
 readme = "README.md"
 license = { text = "Apache-2.0" }
