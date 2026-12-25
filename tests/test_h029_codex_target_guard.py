@@ -630,6 +630,36 @@ def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(
         router.events.close()
 
 
+_VALID_RECEIPT_MID = "00000000-0000-4000-8000-000000000001"
+
+
+def _valid_receipt_bytes(*, mid: str = _VALID_RECEIPT_MID, drop: tuple[str, ...] = (), **overrides: Any) -> bytes:
+    import json
+
+    entry: dict[str, Any] = {
+        "to": LOCAL,
+        "sender": SENDER,
+        "correlation": "c-valid",
+        "attempts": 1,
+        "attempted_at": 1.0,
+        "expires": 4102444800,
+        "status": "forwarded",
+        "finished_at": 2.0,
+    }
+    entry.update(overrides)
+    for key in drop:
+        entry.pop(key, None)
+    return json.dumps({mid: entry}).encode("utf-8")
+
+
+def test_valid_receipt_baseline_accepted(tmp_path: Path) -> None:
+    p = tmp_path / "wake-dispatch.json"
+    p.write_bytes(_valid_receipt_bytes())
+    parsed = read_wake_dispatch_state(p)
+    assert parsed is not None and _VALID_RECEIPT_MID in parsed
+    assert not is_wake_state_corrupt(local_wake_claimed_ids_ro(p))
+
+
 @pytest.mark.parametrize("mode", ["observe", "active"])
 @pytest.mark.parametrize(
     "corrupt_bytes",
@@ -639,15 +669,25 @@ def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(
         b'{"m": null}',
         b'{"m": {"to": "codex:test"}}',
         b'{"m": {"to": "codex:test", "expires": 4102444800, "status": "forwarded"}}',
-        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded"}}',
         b'{"m": "\xc3',
-        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "retry"}}',
-        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": NaN, "status": "forwarded", "finished_at": 1.0}}',
-        b'{"00000000-0000-4000-8000-000000000001": {"to": "corrupt-no-colon", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded", "finished_at": 1.0}}',
-        b'{"m": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded", "finished_at": 1.0}}',
-        b'{"00000000-0000-4000-8000-000000000001": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "bogus", "finished_at": 1.0}}',
-        b'{"00000000-0000-4000-8000-000000000001": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "rejected"}}',
         b"{" * 2000,
+        _valid_receipt_bytes(expires=10**400),
+        _valid_receipt_bytes(expires=-1),
+        _valid_receipt_bytes(expires=float("nan")),
+        _valid_receipt_bytes(attempted_at=10**400),
+        _valid_receipt_bytes(finished_at=10**400),
+        _valid_receipt_bytes(status="retry", due=10**400),
+        _valid_receipt_bytes(ack_checked_at=10**400),
+        _valid_receipt_bytes(unconfirmed_at=10**400),
+        _valid_receipt_bytes(attempts=10**400),
+        _valid_receipt_bytes(status="forwarded", drop=("finished_at",)),
+        _valid_receipt_bytes(status="rejected", drop=("finished_at",)),
+        _valid_receipt_bytes(status="retry", drop=("due",)),
+        _valid_receipt_bytes(status="bogus"),
+        _valid_receipt_bytes(to="corrupt-no-colon"),
+        _valid_receipt_bytes(sender="human:ppucci"),
+        _valid_receipt_bytes(mid="not-a-uuid"),
+        _valid_receipt_bytes(unexpected=1),
     ],
 )
 def test_defect2_corrupt_wake_state_fails_closed_without_crash(

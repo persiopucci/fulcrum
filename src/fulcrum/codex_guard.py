@@ -107,8 +107,18 @@ def persisted_codex_routes_ro(
         conn.close()
 
 
-def _is_finite_number(val: object) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+_MAX_WAKE_TIMESTAMP = 1e15
+_MAX_WAKE_ATTEMPTS = 1_000_000
+
+
+def _is_valid_timestamp(val: object) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        num = float(val)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and 0.0 <= num <= _MAX_WAKE_TIMESTAMP
 
 
 def _is_valid_sender(sender: object) -> bool:
@@ -154,22 +164,22 @@ def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, objec
             or entry["status"] not in _ALLOWED_WAKE_STATUSES
             or isinstance(entry.get("attempts"), bool)
             or not isinstance(entry.get("attempts"), int)
-            or entry["attempts"] < 0
-            or not _is_finite_number(entry.get("expires"))
-            or not _is_finite_number(entry.get("attempted_at"))
+            or not (0 <= entry["attempts"] <= _MAX_WAKE_ATTEMPTS)
+            or not _is_valid_timestamp(entry.get("expires"))
+            or not _is_valid_timestamp(entry.get("attempted_at"))
         ):
             return None
         status = entry["status"]
-        if status == "retry" and not _is_finite_number(entry.get("due")):
+        if status == "retry" and not _is_valid_timestamp(entry.get("due")):
             return None
-        if status in ("forwarded", "queue-accepted", "exhausted", "rejected") and not _is_finite_number(
+        if status in ("forwarded", "queue-accepted", "exhausted", "rejected") and not _is_valid_timestamp(
             entry.get("finished_at")
         ):
             return None
-        if status == "retry" and not entry.get("rearmed") and not _is_finite_number(entry.get("finished_at")):
+        if status == "retry" and not entry.get("rearmed") and not _is_valid_timestamp(entry.get("finished_at")):
             return None
         for opt_num in ("due", "finished_at", "ack_checked_at", "unconfirmed_at"):
-            if opt_num in entry and not _is_finite_number(entry[opt_num]):
+            if opt_num in entry and not _is_valid_timestamp(entry[opt_num]):
                 return None
         for opt_bool in ("rearmed", "resume_requested", "stderr_present"):
             if opt_bool in entry and not isinstance(entry[opt_bool], bool):
