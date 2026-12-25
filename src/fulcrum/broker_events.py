@@ -241,20 +241,22 @@ class BrokerEventsBridge:
         parent_id: str | None = None,
         body: str | None = None,
     ) -> None:
-        try:
-            route = route_for_runtime_address(
-                recipient,
-                gemini_root=self.gemini_root,
-                codex_classifier=self.codex_classifier,
-            )
-        except ValueError:
-            # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
-            return
         guard_reason: str | None = None
         if recipient.startswith("codex:") and self.codex_classifier is not None:
             kind = classify_codex_target(recipient, codex_classifier=self.codex_classifier)
+            route = "codex_local" if kind == "local" else "codex_remote"
             if kind in ("unknown", "ambiguous"):
                 guard_reason = CODEX_GUARD_REASONS[kind]
+        else:
+            try:
+                route = route_for_runtime_address(
+                    recipient,
+                    gemini_root=self.gemini_root,
+                    codex_classifier=self.codex_classifier,
+                )
+            except ValueError:
+                # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
+                return
         disp = self._dispatcher()
         if is_reply and parent_id:
             disp.record_reply(parent_id, sender, at=created_at_epoch)
@@ -458,21 +460,23 @@ def recover_signed_inbox(
                         if ack_fp_after == ack_fp:
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
-                try:
-                    route = route_for_runtime_address(
-                        addr,
-                        gemini_root=gemini_root,
-                        codex_classifier=codex_classifier,
-                    )
-                except ValueError:
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
                 guard_reason: str | None = None
                 if addr.startswith("codex:") and codex_classifier is not None:
                     kind = classify_codex_target(addr, codex_classifier=codex_classifier)
+                    route = "codex_local" if kind == "local" else "codex_remote"
                     if kind in ("unknown", "ambiguous"):
                         guard_reason = CODEX_GUARD_REASONS[kind]
+                else:
+                    try:
+                        route = route_for_runtime_address(
+                            addr,
+                            gemini_root=gemini_root,
+                            codex_classifier=codex_classifier,
+                        )
+                    except ValueError:
+                        if skip_cache is not None:
+                            _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
+                        continue
                 policy = str(frame.get("notification_policy") or "queue")
                 is_reply = bool(frame.get("in_reply_to"))
                 target = DispatchTarget(

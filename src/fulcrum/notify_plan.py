@@ -210,21 +210,23 @@ def plan(
         if msg["message_id"] in handled_ids:
             excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
             continue
+        resolved_route: str | None = None
         if msg["to"].startswith("codex:") and codex_classifier is not None:
             if classify_codex_target(msg["to"], codex_classifier=codex_classifier) != "local":
                 excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
                 continue
+            resolved_route = "codex_local"
         try:
-            if (
-                route_modes.get(
-                    route_for_runtime_address(
-                        msg["to"],
-                        gemini_root=gemini_root,
-                        codex_classifier=codex_classifier,
-                    )
+            route = (
+                resolved_route
+                if resolved_route is not None
+                else route_for_runtime_address(
+                    msg["to"],
+                    gemini_root=gemini_root,
+                    codex_classifier=codex_classifier,
                 )
-                == "active"
-            ):
+            )
+            if route_modes.get(route) == "active":
                 excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
                 continue
         except ValueError:

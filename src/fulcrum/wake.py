@@ -297,21 +297,23 @@ class WakeQueue:
         for target in sorted(peers):
             if not broker_wake_target(target):
                 continue
+            target_route: str | None = None
             if target.startswith("codex:") and self.codex_classifier is not None:
                 if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
                     self._settled_box_cache.pop(target, None)
                     continue
+                target_route = "codex_local"
             try:
-                if (
-                    route_modes.get(
-                        route_for_runtime_address(
-                            target,
-                            gemini_root=gemini_root,
-                            codex_classifier=self.codex_classifier,
-                        )
+                resolved_route = (
+                    target_route
+                    if target_route is not None
+                    else route_for_runtime_address(
+                        target,
+                        gemini_root=gemini_root,
+                        codex_classifier=self.codex_classifier,
                     )
-                    == "active"
-                ):
+                )
+                if route_modes.get(resolved_route) == "active":
                     continue
             except ValueError:
                 pass

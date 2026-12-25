@@ -260,3 +260,33 @@ def test_notify_plan_skips_broker_owned_and_guards_legacy_nonlocal_codex(tmp_pat
     decision = plan(unread, state, cfg, now, inbox=bus.layout.inbox_dir, codex_classifier=_fixture_classifier)
     assert list(decision["by_to"].keys()) == [LOCAL]
     assert decision["excluded_by_codex_guard"] == {DURABLE: 1, UNKNOWN: 1, AMBIGUOUS: 1}
+
+
+def test_single_pass_classification_prevents_local_to_durable_drift(tmp_path: Path) -> None:
+    """Classifier is called exactly once per delivery/recovery decision (fixes P2 review finding)."""
+    bus = _setup_bus(tmp_path)
+    calls = 0
+
+    def local_then_durable(_addr: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "local" if calls == 1 else "durable"
+
+    router = Router(bus, codex_classifier=local_then_durable)
+    res1 = bus.send(SENDER, DURABLE, "msg-1", "corr-sp-1", ttl=3600, hop=1, broker_wake=True)
+    mid1 = res1["delivered"][DURABLE]
+    router.events.on_delivery(SENDER, DURABLE, mid1, "corr-sp-1", 1, time.time(), time.time() + 3600, notification_policy="wake")
+    assert calls == 1
+
+    disp = EventDispatcher(bus.root / "dispatch.sqlite3", is_revoked=lambda a: a in bus.revoked_addresses())
+    try:
+        res2 = bus.send(SENDER, DURABLE, "msg-2", "corr-sp-2", ttl=3600, hop=1, broker_wake=True)
+        mid2 = res2["delivered"][DURABLE]
+        # Second call returns "durable" -> single classification routes straight to codex_remote.
+        assert recover_signed_inbox(bus, disp, codex_classifier=local_then_durable) == 1
+        assert calls == 2
+        rec2 = disp.get_record(mid2, DURABLE)
+        assert rec2 is not None
+        assert rec2["route"] == "codex_remote"
+    finally:
+        disp.close()
