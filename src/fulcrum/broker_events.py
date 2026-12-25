@@ -6,43 +6,53 @@ import hashlib
 import json
 import os
 import socket
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+from fulcrum.codex_guard import (
+    CODEX_GUARD_REASONS,
+    CodexTargetKind,
+    DeliveryDecision,
+    FROZEN_CODEX_REASONS,
+    classify_codex_target,
+    connect_ro as _connect_ro,
+    freeze_codex_conflict_conn,
+    freeze_codex_conflict_db,
+    is_claimed_local,
+    local_wake_claimed_ids_ro,
+    persisted_codex_routes_ro,
+    resolve_codex_decision,
+)
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import VALID_ROUTES, DispatchTarget
 
 EVENTS_WAKE_SOCKET = "events-wake.sock"
 TRIAGE_FEED_SOCKET = "triage-feed.sock"
 
-CodexTargetKind = Literal["local", "durable", "unknown", "ambiguous"]
-_VALID_CODEX_KINDS: frozenset[str] = frozenset({"local", "durable", "unknown", "ambiguous"})
-CODEX_GUARD_REASONS: dict[str, str] = {
-    "durable": "durable_no_submitter",
-    "unknown": "codex_target_unknown",
-    "ambiguous": "codex_target_ambiguous",
-}
-
-
-def classify_codex_target(
-    address: str,
-    *,
-    codex_classifier: Callable[[str], str] | None = None,
-) -> CodexTargetKind:
-    """Classify a Codex target via an explicit authoritative host classifier (fail closed)."""
-    if codex_classifier is None:
-        return "local"
-    try:
-        kind = codex_classifier(address)
-    except Exception:
-        return "ambiguous"
-    if isinstance(kind, str) and kind in _VALID_CODEX_KINDS:
-        return kind  # type: ignore[return-value]
-    return "ambiguous"
+__all__ = [
+    "CODEX_GUARD_REASONS",
+    "CodexTargetKind",
+    "DeliveryDecision",
+    "EVENTS_WAKE_SOCKET",
+    "FROZEN_CODEX_REASONS",
+    "TRIAGE_FEED_SOCKET",
+    "BrokerEventsBridge",
+    "classify_codex_target",
+    "emit_triage_datagram",
+    "event_handled_message_ids_ro",
+    "freeze_codex_conflict_conn",
+    "freeze_codex_conflict_db",
+    "is_claimed_local",
+    "local_wake_claimed_ids_ro",
+    "persisted_codex_routes_ro",
+    "pulse_wake_socket",
+    "read_route_modes_ro",
+    "recover_signed_inbox",
+    "route_for_runtime_address",
+]
 
 
 def pulse_wake_socket(bus_root: Path, *, dgram_sock: socket.socket | None = None) -> None:
@@ -113,17 +123,6 @@ def route_for_runtime_address(
             raise ValueError(f"Unsupported muse address {address!r}")
         return "muse_mewie"
     raise ValueError(f"Unsupported runtime {runtime!r}")
-
-
-def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        conn.close()
-        raise
-    return conn
 
 
 def read_route_modes_ro(db_path: Path) -> dict[str, str]:
@@ -198,8 +197,39 @@ class BrokerEventsBridge:
                 self._disp = EventDispatcher(
                     self.db_path,
                     is_revoked=lambda addr: addr in self.bus.revoked_addresses(),
+                    codex_classifier=self.codex_classifier,
                 )
             return self._disp
+
+    def freeze_conflict(self, message_id: str, recipient: str) -> bool:
+        disp = self._dispatcher()
+        assert disp.conn is not None
+        return freeze_codex_conflict_conn(disp.conn, disp._lock, message_id, recipient)
+
+    def resolve_wake_decision(self, target: str, message_id: str) -> DeliveryDecision | None:
+        """Resolve a single wake decision from persisted dispatch state and current classifier."""
+        if target in ("all", "broadcast"):
+            return None
+        modes = read_route_modes_ro(self.db_path)
+        if target.startswith("codex:"):
+            persisted = persisted_codex_routes_ro(self.db_path, [message_id]).get((message_id, target))
+            claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
+            decision, _persist_guard, should_freeze = resolve_codex_decision(
+                message_id,
+                target,
+                persisted=persisted,
+                claimed_local=is_claimed_local(claimed, message_id, target),
+                codex_classifier=self.codex_classifier,
+                modes=modes,
+            )
+            if should_freeze:
+                self.freeze_conflict(message_id, target)
+            return decision
+        try:
+            route = route_for_runtime_address(target, gemini_root=self.gemini_root)
+        except ValueError:
+            return None
+        return DeliveryDecision(message_id, target, route, modes.get(route, "legacy"))
 
     def close(self) -> None:
         with self._lock:
@@ -240,24 +270,36 @@ class BrokerEventsBridge:
         is_reply: bool = False,
         parent_id: str | None = None,
         body: str | None = None,
-    ) -> None:
-        guard_reason: str | None = None
-        if recipient.startswith("codex:") and self.codex_classifier is not None:
-            kind = classify_codex_target(recipient, codex_classifier=self.codex_classifier)
-            route = "codex_local" if kind == "local" else "codex_remote"
-            if kind in ("unknown", "ambiguous"):
-                guard_reason = CODEX_GUARD_REASONS[kind]
+    ) -> DeliveryDecision | None:
+        disp = self._dispatcher()
+        modes = disp.route_modes()
+        persist_guard: str | None = None
+        conflict_with_existing = False
+        decision: DeliveryDecision
+        if recipient.startswith("codex:"):
+            existing_rec = disp.get_record(message_id, recipient)
+            persisted = (
+                (str(existing_rec["route"]), str(existing_rec["state"]), str(existing_rec["outcome_reason"]))
+                if existing_rec is not None
+                else None
+            )
+            claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
+            decision, persist_guard, conflict_with_existing = resolve_codex_decision(
+                message_id,
+                recipient,
+                persisted=persisted,
+                claimed_local=is_claimed_local(claimed, message_id, recipient),
+                codex_classifier=self.codex_classifier,
+                modes=modes,
+            )
+            route = decision.route
         else:
             try:
-                route = route_for_runtime_address(
-                    recipient,
-                    gemini_root=self.gemini_root,
-                    codex_classifier=self.codex_classifier,
-                )
+                route = route_for_runtime_address(recipient, gemini_root=self.gemini_root)
             except ValueError:
                 # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
-                return
-        disp = self._dispatcher()
+                return None
+            decision = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"))
         if is_reply and parent_id:
             disp.record_reply(parent_id, sender, at=created_at_epoch)
         expect_reply = (not is_reply) and (notification_policy == "wake")
@@ -279,10 +321,12 @@ class BrokerEventsBridge:
             is_receipt=(notification_policy != "wake"),
             is_terminal_reply=False,
             source_type="bus.v1",
-            signal=(guard_reason is None),
+            signal=(persist_guard is None),
             now=created_at_epoch,
-            outcome_reason_override=guard_reason,
+            outcome_reason_override=persist_guard,
         )
+        if conflict_with_existing:
+            self.freeze_conflict(message_id, recipient)
         dgram_sock = self._get_dgram_sock()
         pulse_wake_socket(self.bus.root, dgram_sock=dgram_sock)
         if body is not None:
@@ -306,6 +350,7 @@ class BrokerEventsBridge:
                 dgram_sock=dgram_sock,
             ):
                 self._triage_active = False
+        return decision
 
     def on_ack(self, recipient: str, message_id: str) -> None:
         disp = self._dispatcher()
@@ -363,6 +408,8 @@ def recover_signed_inbox(
         json.dumps(sorted(peers.items()), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     gemini_root = bus.layout.home / ".gemini"
+    claimed_local = local_wake_claimed_ids_ro(bus.root / "wake-dispatch.json")
+    codex_kind_by_addr: dict[str, CodexTargetKind] = {}
     with disp._lock:
         assert disp.conn is not None
         known = {
@@ -462,9 +509,13 @@ def recover_signed_inbox(
                     continue
                 guard_reason: str | None = None
                 if addr.startswith("codex:") and codex_classifier is not None:
-                    kind = classify_codex_target(addr, codex_classifier=codex_classifier)
+                    if addr not in codex_kind_by_addr:
+                        codex_kind_by_addr[addr] = classify_codex_target(addr, codex_classifier=codex_classifier)
+                    kind = codex_kind_by_addr[addr]
                     route = "codex_local" if kind == "local" else "codex_remote"
-                    if kind in ("unknown", "ambiguous"):
+                    if is_claimed_local(claimed_local, mid, addr) and kind != "local":
+                        guard_reason = "codex_target_ambiguous"
+                    elif kind in ("unknown", "ambiguous"):
                         guard_reason = CODEX_GUARD_REASONS[kind]
                 else:
                     try:

@@ -1,0 +1,235 @@
+"""Single-decision Codex target classification and cross-phase conflict guards."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from fulcrum.events_store import Tx, open_private_sqlite
+
+CodexTargetKind = Literal["local", "durable", "unknown", "ambiguous"]
+_VALID_CODEX_KINDS: frozenset[str] = frozenset({"local", "durable", "unknown", "ambiguous"})
+CODEX_GUARD_REASONS: dict[str, str] = {
+    "durable": "durable_no_submitter",
+    "unknown": "codex_target_unknown",
+    "ambiguous": "codex_target_ambiguous",
+}
+FROZEN_CODEX_REASONS: frozenset[str] = frozenset(CODEX_GUARD_REASONS.values())
+_CORRUPT_WAKE_STATE_SENTINEL: tuple[str, str] = ("*", "*")
+
+
+@dataclass(frozen=True)
+class DeliveryDecision:
+    """Single resolved route, mode, and guard outcome carried from delivery to wake."""
+
+    message_id: str
+    recipient: str
+    route: str
+    mode: str
+    codex_kind: CodexTargetKind | None = None
+    guard_reason: str | None = None
+
+
+def connect_ro(db_path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite database read-only with bounded busy timeout."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def classify_codex_target(
+    address: str,
+    *,
+    codex_classifier: Callable[[str], str] | None = None,
+) -> CodexTargetKind:
+    """Classify a Codex target via an explicit authoritative host classifier (fail closed)."""
+    if codex_classifier is None:
+        return "local"
+    try:
+        kind = codex_classifier(address)
+    except Exception:
+        return "ambiguous"
+    if isinstance(kind, str) and kind in _VALID_CODEX_KINDS:
+        return kind  # type: ignore[return-value]
+    return "ambiguous"
+
+
+def persisted_codex_routes_ro(
+    db_path: Path,
+    message_ids: list[str] | set[str],
+) -> dict[tuple[str, str], tuple[str, str, str]]:
+    """Return {(message_id, recipient): (route, state, outcome_reason)} for persisted wake rows."""
+    if not message_ids or not db_path.exists() or db_path.stat().st_size == 0:
+        return {}
+    ids = [str(m) for m in message_ids if isinstance(m, str) and m]
+    if not ids:
+        return {}
+    conn = connect_ro(db_path)
+    try:
+        found: dict[tuple[str, str], tuple[str, str, str]] = {}
+        for start in range(0, len(ids), 200):
+            chunk = ids[start : start + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT message_id, recipient, route, state, outcome_reason FROM dispatches "
+                f"WHERE event_type = 'wake' AND message_id IN ({placeholders})"
+            )
+            for row in conn.execute(sql, chunk):
+                found[(str(row[0]), str(row[1]))] = (str(row[2]), str(row[3]), str(row[4]))
+        return found
+    finally:
+        conn.close()
+
+
+def local_wake_claimed_ids_ro(wake_state_path: Path) -> set[tuple[str, str]]:
+    """Return {(message_id, recipient)} claimed by local WakeQueue; fail closed on corrupt state."""
+    try:
+        raw = wake_state_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return {_CORRUPT_WAKE_STATE_SENTINEL}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {_CORRUPT_WAKE_STATE_SENTINEL}
+    if not isinstance(data, dict):
+        return {_CORRUPT_WAKE_STATE_SENTINEL}
+    return {
+        (str(mid), str(entry.get("to", "")))
+        for mid, entry in data.items()
+        if isinstance(entry, dict)
+    }
+
+
+def is_claimed_local(claimed: set[tuple[str, str]], message_id: str, recipient: str) -> bool:
+    """Return True if wake-dispatch state claims this message locally or is unreadable."""
+    return _CORRUPT_WAKE_STATE_SENTINEL in claimed or (message_id, recipient) in claimed
+
+
+def freeze_codex_conflict_conn(
+    conn: sqlite3.Connection,
+    lock: threading.RLock,
+    message_id: str,
+    recipient: str,
+) -> bool:
+    """Freeze a non-terminal wake row on cross-phase Codex route conflict."""
+    with Tx(conn, lock):
+        cur = conn.execute(
+            "UPDATE dispatches "
+            "SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', next_retry_at = NULL "
+            "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
+            "AND state IN ('persisted', 'queued')",
+            (message_id, recipient),
+        )
+        return cur.rowcount > 0
+
+
+def freeze_codex_conflict_db(db_path: Path, message_id: str, recipient: str) -> bool:
+    """Open dispatch DB privately and freeze a conflicting non-terminal Codex wake row."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return False
+    conn = open_private_sqlite(db_path)
+    try:
+        return freeze_codex_conflict_conn(conn, threading.RLock(), message_id, recipient)
+    finally:
+        conn.close()
+
+
+def resolve_codex_decision(
+    message_id: str,
+    recipient: str,
+    *,
+    persisted: tuple[str, str, str] | None,
+    claimed_local: bool,
+    codex_classifier: Callable[[str], str] | None,
+    modes: dict[str, str],
+) -> tuple[DeliveryDecision, str | None, bool]:
+    """Resolve (decision, persist_guard, should_freeze_existing) for a Codex wake envelope."""
+    frozen_outcomes = ("codex_target_unknown", "codex_target_ambiguous")
+    if codex_classifier is not None:
+        kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+        c_route = "codex_local" if kind == "local" else "codex_remote"
+        if (persisted is not None and persisted[0] != c_route) or (claimed_local and kind != "local"):
+            route = persisted[0] if persisted is not None else "codex_remote"
+            dec = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"), "ambiguous", "codex_target_ambiguous")
+            return dec, "codex_target_ambiguous", persisted is not None
+        if persisted is not None and persisted[2] in frozen_outcomes:
+            f_reason = persisted[2]
+            f_kind: CodexTargetKind = "unknown" if f_reason == "codex_target_unknown" else "ambiguous"
+            dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), f_kind, f_reason)
+            return dec, f_reason, False
+        persist_guard = CODEX_GUARD_REASONS[kind] if kind in ("unknown", "ambiguous") else None
+        wake_guard = CODEX_GUARD_REASONS[kind] if kind != "local" else None
+        return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, wake_guard), persist_guard, False
+    if persisted is not None and persisted[2] in frozen_outcomes:
+        f_reason = persisted[2]
+        f_kind = "unknown" if f_reason == "codex_target_unknown" else "ambiguous"
+        dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), f_kind, f_reason)
+        return dec, f_reason, False
+    if persisted is not None and persisted[0] != "codex_local":
+        dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "durable", "durable_no_submitter")
+        return dec, None, False
+    return DeliveryDecision(message_id, recipient, "codex_local", modes.get("codex_local", "legacy"), "local", None), None, False
+
+
+def verify_queued_codex_routes(
+    conn: sqlite3.Connection,
+    lock: threading.RLock,
+    codex_classifier: Callable[[str], str] | None,
+) -> int:
+    """Freeze queued Codex rows whose persisted route disagrees with the current classifier."""
+    if codex_classifier is None:
+        return 0
+    with lock:
+        rows = conn.execute(
+            """
+            SELECT d.id, d.recipient, d.route
+            FROM dispatches d
+            JOIN routes r ON r.route = d.route
+            WHERE r.mode IN ('observe', 'active')
+              AND d.state = 'queued'
+              AND d.route IN ('codex_local', 'codex_remote')
+              AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
+            """
+        ).fetchall()
+    if not rows:
+        return 0
+    kind_by_recipient: dict[str, CodexTargetKind] = {}
+    conflict_ids: list[int] = []
+    for row in rows:
+        recipient = str(row["recipient"])
+        if recipient not in kind_by_recipient:
+            kind_by_recipient[recipient] = classify_codex_target(
+                recipient,
+                codex_classifier=codex_classifier,
+            )
+        kind = kind_by_recipient[recipient]
+        expected_route = (
+            "codex_local" if kind == "local" else ("codex_remote" if kind == "durable" else None)
+        )
+        if expected_route is None or expected_route != str(row["route"]):
+            conflict_ids.append(int(row["id"]))
+    if not conflict_ids:
+        return 0
+    frozen = 0
+    with Tx(conn, lock):
+        for row_id in conflict_ids:
+            cur = conn.execute(
+                "UPDATE dispatches "
+                "SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', next_retry_at = NULL "
+                "WHERE id = ? AND state = 'queued'",
+                (row_id,),
+            )
+            frozen += cur.rowcount
+    return frozen

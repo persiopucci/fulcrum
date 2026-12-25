@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fulcrum.codex_guard import verify_queued_codex_routes
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, RouteAdapter, route_for_address
 from fulcrum.events_store import (
     ROUTE_MODES,
@@ -66,6 +67,7 @@ class EventDispatcher:
         safety_reconcile_s: float = 15.0,
         legacy_inbox_dir: Path | None = None,
         extra_wake_fd: int | None = None,
+        codex_classifier: Callable[[str], str] | None = None,
     ) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
@@ -80,6 +82,7 @@ class EventDispatcher:
             self.conn.executescript(SCHEMA_SQL)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
+            self._codex_classifier = codex_classifier
             self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
             self.max_attempts = max(1, int(max_attempts))
             self.max_hops = max(1, int(max_hops))
@@ -99,11 +102,9 @@ class EventDispatcher:
     def __enter__(self) -> EventDispatcher:
         return self
 
-    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
-        self.close()
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None: self.close()
 
-    def __del__(self) -> None:
-        self.close()
+    def __del__(self) -> None: self.close()
 
     def _tx(self) -> Tx:
         assert self.conn is not None
@@ -438,6 +439,8 @@ class EventDispatcher:
         ts = time.time() if now is None else float(now)
         self.reconcile_startup(now=ts)
         self._reconcile_uncertain_rows(ts)
+        assert self.conn is not None
+        verify_queued_codex_routes(self.conn, self._lock, self._codex_classifier)
 
         with self._lock:
             assert self.conn is not None

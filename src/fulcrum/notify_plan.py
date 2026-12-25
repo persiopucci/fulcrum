@@ -9,10 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from fulcrum.broker_events import (
-    classify_codex_target,
     event_handled_message_ids_ro,
     read_route_modes_ro,
     route_for_runtime_address,
+)
+from fulcrum.codex_guard import (
+    FROZEN_CODEX_REASONS,
+    classify_codex_target,
+    persisted_codex_routes_ro,
 )
 from fulcrum.storage import StorageLayout
 
@@ -197,6 +201,11 @@ def plan(
     gemini_root = StorageLayout.resolve().home / ".gemini"
     route_modes = read_route_modes_ro(dispatch_db)
     handled_ids = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in unread])
+    persisted_codex = persisted_codex_routes_ro(
+        dispatch_db,
+        [m["message_id"] for m in unread if str(m.get("to", "")).startswith("codex:")],
+    )
+    codex_kind_by_to: dict[str, str] = {}
     grok_names = cfg["grok_names"]
     unenrolled = 0
     excluded: dict[str, int] = {}
@@ -211,11 +220,22 @@ def plan(
             excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
             continue
         resolved_route: str | None = None
-        if msg["to"].startswith("codex:") and codex_classifier is not None:
-            if classify_codex_target(msg["to"], codex_classifier=codex_classifier) != "local":
+        if msg["to"].startswith("codex:"):
+            p_entry = persisted_codex.get((msg["message_id"], msg["to"]))
+            if codex_classifier is not None:
+                if msg["to"] not in codex_kind_by_to:
+                    codex_kind_by_to[msg["to"]] = classify_codex_target(msg["to"], codex_classifier=codex_classifier)
+                kind = codex_kind_by_to[msg["to"]]
+                c_route = "codex_local" if kind == "local" else "codex_remote"
+                if kind != "local" or (
+                    p_entry is not None and (p_entry[0] != c_route or p_entry[2] in FROZEN_CODEX_REASONS)
+                ):
+                    excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
+                    continue
+                resolved_route = "codex_local"
+            elif p_entry is not None and (p_entry[0] != "codex_local" or p_entry[2] in FROZEN_CODEX_REASONS):
                 excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
                 continue
-            resolved_route = "codex_local"
         try:
             route = (
                 resolved_route

@@ -12,11 +12,16 @@ import time
 from time import monotonic as _monotonic
 
 from fulcrum.broker_events import (
-    CODEX_GUARD_REASONS,
-    classify_codex_target,
     event_handled_message_ids_ro,
     read_route_modes_ro,
     route_for_runtime_address,
+)
+from fulcrum.codex_guard import (
+    CODEX_GUARD_REASONS,
+    FROZEN_CODEX_REASONS,
+    classify_codex_target,
+    freeze_codex_conflict_db,
+    persisted_codex_routes_ro,
 )
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
@@ -160,12 +165,23 @@ class WakeQueue:
             return json.loads(self.path.read_text())
         return {}
 
-    def attempt(self, target, message_id):
+    def attempt(self, target, message_id, *, _trusted_local=False):
         """Claim a signed unread message before any external dispatch attempt."""
-        if target.startswith("codex:") and self.codex_classifier is not None:
-            kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
-            if kind != "local":
-                return CODEX_GUARD_REASONS[kind], False
+        if target.startswith("codex:") and not _trusted_local:
+            dispatch_db = self.bus.root / "dispatch.sqlite3"
+            persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
+            if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
+                return persisted[2], False
+            if self.codex_classifier is not None:
+                kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+                c_route = "codex_local" if kind == "local" else "codex_remote"
+                if persisted is not None and persisted[0] != c_route:
+                    freeze_codex_conflict_db(dispatch_db, message_id, target)
+                    return "codex_target_ambiguous", False
+                if kind != "local":
+                    return CODEX_GUARD_REASONS[kind], False
+            elif persisted is not None and persisted[0] != "codex_local":
+                return "durable_no_submitter", False
         with self.bus.layout.transaction(self.bus.root):
             if target not in self.bus.peers():
                 return "revoked", False
@@ -239,6 +255,14 @@ class WakeQueue:
         ):
             raise ValueError("No stopped wake eligible for rearming")
         target = entry["to"]
+        if target.startswith("codex:"):
+            dispatch_db = self.bus.root / "dispatch.sqlite3"
+            persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
+            if persisted is not None and (persisted[0] != "codex_local" or persisted[2] in FROZEN_CODEX_REASONS):
+                raise ValueError("No stopped wake eligible for rearming")
+            if self.codex_classifier is not None:
+                if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
+                    raise ValueError("No stopped wake eligible for rearming")
         messages = self.bus.read(target, message_id=message_id) if target in self.bus.peers() else []
         if (
             not messages or messages[0].get("wake_owner") != "broker"
@@ -297,26 +321,16 @@ class WakeQueue:
         for target in sorted(peers):
             if not broker_wake_target(target):
                 continue
-            target_route: str | None = None
-            if target.startswith("codex:") and self.codex_classifier is not None:
-                if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
-                    self._settled_box_cache.pop(target, None)
-                    continue
-                target_route = "codex_local"
-            try:
-                resolved_route = (
-                    target_route
-                    if target_route is not None
-                    else route_for_runtime_address(
-                        target,
-                        gemini_root=gemini_root,
-                        codex_classifier=self.codex_classifier,
-                    )
-                )
-                if route_modes.get(resolved_route) == "active":
-                    continue
-            except ValueError:
-                pass
+            is_codex = target.startswith("codex:")
+            if not is_codex:
+                try:
+                    resolved_route = route_for_runtime_address(target, gemini_root=gemini_root)
+                    if route_modes.get(resolved_route) == "active":
+                        continue
+                except ValueError:
+                    pass
+            elif self.codex_classifier is None and route_modes.get("codex_local") == "active":
+                continue
             has_retry = target in retry_targets
             box_fp = self._box_fingerprint(target)
             if not has_retry and box_fp is not None:
@@ -344,17 +358,47 @@ class WakeQueue:
                     )
                     messages = self.bus.read(target, _peers=cur_peers) if use_peers_arg else self.bus.read(target)
                 handled = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in messages])
-                pending_left = False
-                for msg in messages:
-                    if msg["message_id"] in handled:
+                pending_msgs = [
+                    msg for msg in messages if msg["message_id"] not in handled and msg.get("wake_owner") == "broker"
+                ]
+                if not pending_msgs:
+                    if not has_retry and box_fp is not None:
+                        self._put_settled_box(target, (cur_digest, box_fp, _monotonic()))
+                    else:
+                        self._settled_box_cache.pop(target, None)
+                    continue
+                guarded_skipped = False
+                if is_codex:
+                    persisted_map = persisted_codex_routes_ro(dispatch_db, [m["message_id"] for m in pending_msgs])
+                    if self.codex_classifier is not None:
+                        kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+                        c_route = "codex_local" if kind == "local" else "codex_remote"
+                        for msg in pending_msgs:
+                            p_entry = persisted_map.get((msg["message_id"], target))
+                            if p_entry is not None and p_entry[0] != c_route:
+                                freeze_codex_conflict_db(dispatch_db, msg["message_id"], target)
+                        if kind != "local" or route_modes.get("codex_local") == "active":
+                            self._settled_box_cache.pop(target, None)
+                            continue
+                    elif route_modes.get("codex_local") == "active":
                         continue
-                    if msg.get("wake_owner") == "broker":
-                        status, attempted = self.attempt(target, msg["message_id"])
-                        dispatched += attempted
-                        if status == "retry":
-                            pending_left = True
-                        if dispatched >= 8:
-                            return
+                    runnable_msgs = [
+                        msg
+                        for msg in pending_msgs
+                        if (p := persisted_map.get((msg["message_id"], target))) is None
+                        or (p[0] == "codex_local" and p[2] not in FROZEN_CODEX_REASONS)
+                    ]
+                    guarded_skipped = len(runnable_msgs) != len(pending_msgs)
+                else:
+                    runnable_msgs = pending_msgs
+                pending_left = guarded_skipped
+                for msg in runnable_msgs:
+                    status, attempted = self.attempt(target, msg["message_id"], _trusted_local=is_codex)
+                    dispatched += attempted
+                    if status == "retry":
+                        pending_left = True
+                    if dispatched >= 8:
+                        return
                 if not pending_left and not has_retry and box_fp is not None:
                     self._put_settled_box(target, (cur_digest, box_fp, _monotonic()))
                 else:
