@@ -8,7 +8,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
+from fulcrum.broker_events import (
+    classify_codex_target,
+    event_handled_message_ids_ro,
+    read_route_modes_ro,
+    route_for_runtime_address,
+)
 from fulcrum.storage import StorageLayout
 
 DEFAULTS: dict[str, Any] = {
@@ -177,6 +182,7 @@ def plan(
     now: float,
     *,
     inbox: Path | None = None,
+    codex_classifier: Any = None,
 ) -> dict[str, Any]:
     """Decide what to announce. Pure function of its inputs."""
     first_run = not state.get("initialized")
@@ -195,6 +201,7 @@ def plan(
     unenrolled = 0
     excluded: dict[str, int] = {}
     excluded_events: dict[str, int] = {}
+    excluded_codex: dict[str, int] = {}
     announce: list[dict[str, Any]] = []
     seeded: list[dict[str, Any]] = []
     for msg in unread:
@@ -203,8 +210,21 @@ def plan(
         if msg["message_id"] in handled_ids:
             excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
             continue
+        if msg["to"].startswith("codex:") and codex_classifier is not None:
+            if classify_codex_target(msg["to"], codex_classifier=codex_classifier) != "local":
+                excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
+                continue
         try:
-            if route_modes.get(route_for_runtime_address(msg["to"], gemini_root=gemini_root)) == "active":
+            if (
+                route_modes.get(
+                    route_for_runtime_address(
+                        msg["to"],
+                        gemini_root=gemini_root,
+                        codex_classifier=codex_classifier,
+                    )
+                )
+                == "active"
+            ):
                 excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
                 continue
         except ValueError:
@@ -251,6 +271,7 @@ def plan(
         "unenrolled": unenrolled,
         "excluded_by_grok_names": excluded,
         "excluded_by_active_events": excluded_events,
+        "excluded_by_codex_guard": excluded_codex,
     }
 
 

@@ -194,6 +194,7 @@ class EventDispatcher:
         source_type: str = "bus.v1",
         signal: bool = True,
         now: float | None = None,
+        outcome_reason_override: str | None = None,
     ) -> str:
         """Persist dispatch intent durably before signaling any consumer."""
         if not _VALID_ID_RE.fullmatch(target.message_id):
@@ -210,7 +211,19 @@ class EventDispatcher:
             or is_receipt
             or is_terminal_reply
         )
-        reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else ""))
+        reason = (
+            "suppressed_silent"
+            if suppress
+            else (
+                "max_hops"
+                if target.hop > self.max_hops
+                else (
+                    "expired"
+                    if target.expires_at_epoch <= ts
+                    else (outcome_reason_override or "")
+                )
+            )
+        )
 
         with self._tx():
             assert self.conn is not None

@@ -22,7 +22,7 @@ except ModuleNotFoundError:
     InvalidSignature = Exception
     Ed25519PublicKey = None
 
-from fulcrum.broker_events import BrokerEventsBridge
+from fulcrum.broker_events import CODEX_GUARD_REASONS, BrokerEventsBridge, classify_codex_target
 from fulcrum.core.identity import _classify_process, _proc_info_linux
 from fulcrum.core.inbox import _write_envelope
 from fulcrum.storage import ensure_private_dir, write_private_text
@@ -109,14 +109,15 @@ def verify(peers, runtime, challenge, packet):
 
 
 class Router:
-    def __init__(self, bus):
+    def __init__(self, bus, *, codex_classifier=None):
         _require_cryptography()
         self.bus = bus
         self.lock = threading.Lock()
         self.traffic = collections.defaultdict(collections.deque)
         self.state = bus.root / "routing.json"
-        self.wakes = WakeQueue(bus)
-        self.events = BrokerEventsBridge(bus)
+        self.codex_classifier = codex_classifier
+        self.wakes = WakeQueue(bus, codex_classifier=codex_classifier)
+        self.events = BrokerEventsBridge(bus, codex_classifier=codex_classifier)
 
     def _sync_reply_hop(self, corr, hop, now):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}
@@ -140,6 +141,11 @@ class Router:
             if mode == "active":
                 result["notification"] = "events-queued"
                 result["wake_status"] = "events-active"
+            elif target.startswith("codex:") and self.codex_classifier is not None and (
+                (kind := classify_codex_target(target, codex_classifier=self.codex_classifier)) != "local"
+            ):
+                result["notification"] = "inbox"
+                result["wake_status"] = CODEX_GUARD_REASONS[kind]
             elif broker_wake_target(target):
                 status, _ = self.wakes.attempt(target, message_id)
                 result["notification"] = status if status in {"forwarded", "queue-accepted"} else "inbox"

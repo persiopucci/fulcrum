@@ -11,7 +11,13 @@ import threading
 import time
 from time import monotonic as _monotonic
 
-from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
+from fulcrum.broker_events import (
+    CODEX_GUARD_REASONS,
+    classify_codex_target,
+    event_handled_message_ids_ro,
+    read_route_modes_ro,
+    route_for_runtime_address,
+)
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
 from fulcrum.storage import StorageLayout, write_private_text
@@ -94,9 +100,10 @@ def dispatch_codex(target, sender, message_id):
 
 
 class WakeQueue:
-    def __init__(self, bus, dispatch=None):
+    def __init__(self, bus, dispatch=None, *, codex_classifier=None):
         self.bus = bus
         self.dispatch = dispatch or self.dispatch_notice
+        self.codex_classifier = codex_classifier
         self.codex_slot = threading.Lock()
         self.path = bus.root / "wake-dispatch.json"
         self.active = set()
@@ -155,6 +162,10 @@ class WakeQueue:
 
     def attempt(self, target, message_id):
         """Claim a signed unread message before any external dispatch attempt."""
+        if target.startswith("codex:") and self.codex_classifier is not None:
+            kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+            if kind != "local":
+                return CODEX_GUARD_REASONS[kind], False
         with self.bus.layout.transaction(self.bus.root):
             if target not in self.bus.peers():
                 return "revoked", False
@@ -286,8 +297,21 @@ class WakeQueue:
         for target in sorted(peers):
             if not broker_wake_target(target):
                 continue
+            if target.startswith("codex:") and self.codex_classifier is not None:
+                if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
+                    self._settled_box_cache.pop(target, None)
+                    continue
             try:
-                if route_modes.get(route_for_runtime_address(target, gemini_root=gemini_root)) == "active":
+                if (
+                    route_modes.get(
+                        route_for_runtime_address(
+                            target,
+                            gemini_root=gemini_root,
+                            codex_classifier=self.codex_classifier,
+                        )
+                    )
+                    == "active"
+                ):
                     continue
             except ValueError:
                 pass

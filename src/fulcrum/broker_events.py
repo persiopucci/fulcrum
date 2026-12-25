@@ -9,14 +9,40 @@ import socket
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import VALID_ROUTES, DispatchTarget
 
 EVENTS_WAKE_SOCKET = "events-wake.sock"
 TRIAGE_FEED_SOCKET = "triage-feed.sock"
+
+CodexTargetKind = Literal["local", "durable", "unknown", "ambiguous"]
+_VALID_CODEX_KINDS: frozenset[str] = frozenset({"local", "durable", "unknown", "ambiguous"})
+CODEX_GUARD_REASONS: dict[str, str] = {
+    "durable": "durable_no_submitter",
+    "unknown": "codex_target_unknown",
+    "ambiguous": "codex_target_ambiguous",
+}
+
+
+def classify_codex_target(
+    address: str,
+    *,
+    codex_classifier: Callable[[str], str] | None = None,
+) -> CodexTargetKind:
+    """Classify a Codex target via an explicit authoritative host classifier (fail closed)."""
+    if codex_classifier is None:
+        return "local"
+    try:
+        kind = codex_classifier(address)
+    except Exception:
+        return "ambiguous"
+    if isinstance(kind, str) and kind in _VALID_CODEX_KINDS:
+        return kind  # type: ignore[return-value]
+    return "ambiguous"
 
 
 def pulse_wake_socket(bus_root: Path, *, dgram_sock: socket.socket | None = None) -> None:
@@ -60,14 +86,19 @@ def emit_triage_datagram(
         return False
 
 
-def route_for_runtime_address(address: str, *, gemini_root: Path | None = None) -> str:
+def route_for_runtime_address(
+    address: str,
+    *,
+    gemini_root: Path | None = None,
+    codex_classifier: Callable[[str], str] | None = None,
+) -> str:
     """Resolve canonical Fulcrum event route from a recipient session address."""
     if ":" not in address:
         raise ValueError(f"Invalid session address {address!r}")
     runtime, _, sid = address.partition(":")
     runtime = runtime.strip().lower()
     if runtime == "codex":
-        return "codex_local"
+        return "codex_local" if classify_codex_target(address, codex_classifier=codex_classifier) == "local" else "codex_remote"
     if runtime == "agy":
         root = gemini_root if gemini_root is not None else (Path.home() / ".gemini")
         cli_db = root / "antigravity-cli" / "conversations" / f"{sid}.db"
@@ -129,7 +160,8 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
                 f"SELECT message_id FROM dispatches WHERE message_id IN ({placeholders}) "
                 "AND (state IN ('adapter_accepted', 'native_started', 'acked', 'replied') "
                 "OR outcome_reason IN ('refused', 'max_attempts', 'uncertain', 'uncertain_exhausted', "
-                "'suppressed_silent', 'max_hops', 'expired', 'revoked'))"
+                "'suppressed_silent', 'max_hops', 'expired', 'revoked', "
+                "'codex_target_unknown', 'codex_target_ambiguous', 'durable_no_submitter'))"
             )
             for row in conn.execute(sql, chunk):
                 handled.add(str(row[0]))
@@ -141,10 +173,11 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
 class BrokerEventsBridge:
     """Records broker deliveries, acks, and replies into dispatch.sqlite3 over WAL."""
 
-    def __init__(self, bus: Any) -> None:
+    def __init__(self, bus: Any, *, codex_classifier: Callable[[str], str] | None = None) -> None:
         self.bus = bus
         self.db_path: Path = bus.root / "dispatch.sqlite3"
         self.gemini_root: Path = bus.layout.home / ".gemini"
+        self.codex_classifier = codex_classifier
         self._lock = threading.RLock()
         self._disp: EventDispatcher | None = None
         self._dgram_sock: socket.socket | None = None
@@ -184,7 +217,11 @@ class BrokerEventsBridge:
         if target in ("all", "broadcast"):
             return "legacy"
         try:
-            route = route_for_runtime_address(target, gemini_root=self.gemini_root)
+            route = route_for_runtime_address(
+                target,
+                gemini_root=self.gemini_root,
+                codex_classifier=self.codex_classifier,
+            )
         except ValueError:
             return "legacy"
         return read_route_modes_ro(self.db_path).get(route, "legacy")
@@ -205,10 +242,19 @@ class BrokerEventsBridge:
         body: str | None = None,
     ) -> None:
         try:
-            route = route_for_runtime_address(recipient, gemini_root=self.gemini_root)
+            route = route_for_runtime_address(
+                recipient,
+                gemini_root=self.gemini_root,
+                codex_classifier=self.codex_classifier,
+            )
         except ValueError:
             # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
             return
+        guard_reason: str | None = None
+        if recipient.startswith("codex:") and self.codex_classifier is not None:
+            kind = classify_codex_target(recipient, codex_classifier=self.codex_classifier)
+            if kind in ("unknown", "ambiguous"):
+                guard_reason = CODEX_GUARD_REASONS[kind]
         disp = self._dispatcher()
         if is_reply and parent_id:
             disp.record_reply(parent_id, sender, at=created_at_epoch)
@@ -231,8 +277,9 @@ class BrokerEventsBridge:
             is_receipt=(notification_policy != "wake"),
             is_terminal_reply=False,
             source_type="bus.v1",
-            signal=True,
+            signal=(guard_reason is None),
             now=created_at_epoch,
+            outcome_reason_override=guard_reason,
         )
         dgram_sock = self._get_dgram_sock()
         pulse_wake_socket(self.bus.root, dgram_sock=dgram_sock)
@@ -299,6 +346,7 @@ def recover_signed_inbox(
     *,
     now: float | None = None,
     skip_cache: dict[str, Any] | None = None,
+    codex_classifier: Callable[[str], str] | None = None,
 ) -> int:
     """Reconcile any unread signed bus.v1 envelopes on disk not yet recorded in dispatch.sqlite3."""
     from fulcrum.bus import InvalidSignature, verify_delivery
@@ -411,11 +459,20 @@ def recover_signed_inbox(
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 try:
-                    route = route_for_runtime_address(addr, gemini_root=gemini_root)
+                    route = route_for_runtime_address(
+                        addr,
+                        gemini_root=gemini_root,
+                        codex_classifier=codex_classifier,
+                    )
                 except ValueError:
                     if skip_cache is not None:
                         _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
+                guard_reason: str | None = None
+                if addr.startswith("codex:") and codex_classifier is not None:
+                    kind = classify_codex_target(addr, codex_classifier=codex_classifier)
+                    if kind in ("unknown", "ambiguous"):
+                        guard_reason = CODEX_GUARD_REASONS[kind]
                 policy = str(frame.get("notification_policy") or "queue")
                 is_reply = bool(frame.get("in_reply_to"))
                 target = DispatchTarget(
@@ -434,8 +491,9 @@ def recover_signed_inbox(
                     expect_reply=(not is_reply) and (policy == "wake"),
                     is_receipt=(policy != "wake"),
                     is_terminal_reply=False,
-                    signal=True,
+                    signal=(guard_reason is None),
                     now=ts,
+                    outcome_reason_override=guard_reason,
                 )
                 if skip_cache is not None:
                     skip_cache.pop(env_path_str, None)
