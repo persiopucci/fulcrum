@@ -19,6 +19,7 @@ from fulcrum.storage import StorageLayout, write_private_text
 RETRY_DELAYS = (15, 60)
 ACK_WARNING_SECONDS = 120
 SAFETY_RESCAN_SECONDS = 300.0
+MAX_SETTLED_BOX_CACHE_ENTRIES = 8192
 BRIDGE = os.environ.get("FULCRUM_AGY_SOCKET")
 
 
@@ -101,6 +102,14 @@ class WakeQueue:
         self.active = set()
         self._settled_box_cache = {}
 
+    def _put_settled_box(self, target, value):
+        if target in self._settled_box_cache:
+            self._settled_box_cache.pop(target, None)
+        else:
+            while len(self._settled_box_cache) >= MAX_SETTLED_BOX_CACHE_ENTRIES:
+                self._settled_box_cache.pop(next(iter(self._settled_box_cache)), None)
+        self._settled_box_cache[target] = value
+
     def _box_fingerprint(self, target):
         try:
             rt, sid = parse_address(target)
@@ -119,11 +128,13 @@ class WakeQueue:
                         return None
                     items.append((entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
         except FileNotFoundError:
-            return ()
+            return ""
         except OSError:
             return None
+        if not items:
+            return ""
         items.sort()
-        return tuple(items)
+        return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     def dispatch_notice(self, target, sender, message_id):
         if target.startswith("agy:"):
@@ -287,9 +298,10 @@ class WakeQueue:
                 if cached is not None:
                     cached_digest, cached_fp, cached_at = cached
                     if cached_digest == peers_digest and cached_fp == box_fp and (now_mono - cached_at) < SAFETY_RESCAN_SECONDS:
+                        self._put_settled_box(target, cached)
                         continue
-            if box_fp == () and not has_retry:
-                self._settled_box_cache[target] = (peers_digest, (), now_mono)
+            if box_fp == "" and not has_retry:
+                self._put_settled_box(target, (peers_digest, "", now_mono))
                 continue
             try:
                 with self.bus.layout.transaction(self.bus.root):
@@ -318,7 +330,7 @@ class WakeQueue:
                         if dispatched >= 8:
                             return
                 if not pending_left and not has_retry and box_fp is not None:
-                    self._settled_box_cache[target] = (cur_digest, box_fp, _monotonic())
+                    self._put_settled_box(target, (cur_digest, box_fp, _monotonic()))
                 else:
                     self._settled_box_cache.pop(target, None)
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:

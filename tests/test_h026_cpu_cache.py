@@ -151,7 +151,7 @@ def test_recover_signed_inbox_skip_cache_invalidation(tmp_path: Path) -> None:
         bad_file = box / "00000000-0000-4000-8000-999999999999.json"
         bad_file.write_text("{not-json", encoding="utf-8")
 
-        skip_cache: dict[str, tuple[int, int, int, str]] = {}
+        skip_cache: dict = {}
         # Wait for expiry.
         time.sleep(1.1)
         assert recover_signed_inbox(bus, disp, skip_cache=skip_cache) == 0
@@ -159,7 +159,7 @@ def test_recover_signed_inbox_skip_cache_invalidation(tmp_path: Path) -> None:
         assert exp_path in skip_cache
         assert str(bad_file) in skip_cache
 
-        # Replace malformed file with a valid unread signed envelope -> must be recovered immediately.
+        # A valid unread signed envelope added to the box must be recovered immediately.
         good = bus.send(sender, recipient, "fresh", "corr-good", ttl=3600, hop=1, broker_wake=True)
         good_mid = good["delivered"][recipient]
         good_path = box / f"{good_mid}.json"
@@ -172,7 +172,7 @@ def test_recover_signed_inbox_skip_cache_invalidation(tmp_path: Path) -> None:
         tmp_rep.write_text("{still-bad", encoding="utf-8")
         os.replace(tmp_rep, bad_file)
         assert recover_signed_inbox(bus, disp, skip_cache=skip_cache) == 0
-        assert skip_cache[str(bad_file)] != old_entry
+        assert skip_cache[str(bad_file)][0] != old_entry[0]
 
         # Delete bad_file -> pruned from skip_cache.
         bad_file.unlink()
@@ -184,7 +184,7 @@ def test_recover_signed_inbox_skip_cache_invalidation(tmp_path: Path) -> None:
         old_exp = skip_cache[exp_path]
         bus.change(third)
         recover_signed_inbox(bus, disp, skip_cache=skip_cache)
-        assert skip_cache[exp_path][5] != old_exp[5]
+        assert skip_cache[exp_path][0][5] != old_exp[0][5]
     finally:
         disp.close()
 
@@ -309,5 +309,140 @@ def test_recover_signed_inbox_mtime_restored_invalidates_via_ctime(tmp_path: Pat
         env_path.write_bytes(valid_bytes)
         os.utime(env_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
         assert recover_signed_inbox(bus, disp, skip_cache=skip_cache) == 1
+    finally:
+        disp.close()
+
+
+def test_v041_premerge_review_regressions(tmp_path: Path, monkeypatch) -> None:
+    from fulcrum import broker_events, wake
+
+    bus, disp, sender, recipient = _make_env(tmp_path)
+    try:
+        rt, sid = recipient.split(":", 1)
+        box = bus.layout.inbox_dir / rt / sid
+        box.mkdir(parents=True, exist_ok=True)
+
+        # 1. Invalid UTF-8 .json file must NOT crash recover_signed_inbox().
+        non_utf8 = box / "00000000-0000-4000-8000-666666666666.json"
+        non_utf8.write_bytes(b"\xff\xfe\xfd{invalid")
+        skip_cache: dict = {}
+        assert recover_signed_inbox(bus, disp, skip_cache=skip_cache) == 0
+        assert str(non_utf8) in skip_cache
+        # A subsequent valid envelope in the same box is still recovered cleanly.
+        res_ok = bus.send(sender, recipient, "after-utf8", "corr-u8", ttl=3600, hop=1, broker_wake=True)
+        assert res_ok["delivered"][recipient]
+        assert recover_signed_inbox(bus, disp, skip_cache=skip_cache) == 1
+
+        # 2. Transient OSError during ACK stat() must NOT poison skip_cache with None.
+        res_ack = bus.send(sender, recipient, "ack-flaky", "corr-af", ttl=3600, hop=1, broker_wake=True)
+        mid_ack = res_ack["delivered"][recipient]
+        bus.read(recipient, ack=mid_ack)
+        ack_path = bus.root / "acks" / rt / sid / f"{mid_ack}.json"
+        env_path = box / f"{mid_ack}.json"
+        raw_env = json.loads(env_path.read_text(encoding="utf-8"))
+        raw_env["acked"] = False
+        env_path.write_text(json.dumps(raw_env), encoding="utf-8")
+
+        orig_ack_fp = broker_events._ack_fingerprint
+        monkeypatch.setattr(broker_events, "_ack_fingerprint", lambda *_args: None)
+        flaky_cache: dict = {}
+        assert recover_signed_inbox(bus, disp, skip_cache=flaky_cache) == 0
+        assert str(env_path) not in flaky_cache
+
+        monkeypatch.setattr(broker_events, "_ack_fingerprint", orig_ack_fp)
+        ack_path.unlink()
+        assert recover_signed_inbox(bus, disp, skip_cache=flaky_cache) == 1
+
+        # 3. Clock moving backward invalidates cached expired decision immediately.
+        res_exp = bus.send(sender, recipient, "clock-back", "corr-cb", ttl=60, hop=1, broker_wake=True)
+        exp_mid = res_exp["delivered"][recipient]
+        exp_path = box / f"{exp_mid}.json"
+        now_val = time.time()
+        clock_cache: dict = {}
+        assert recover_signed_inbox(bus, disp, now=now_val + 3600.0, skip_cache=clock_cache) == 0
+        assert str(exp_path) in clock_cache
+        assert recover_signed_inbox(bus, disp, now=now_val + 1.0, skip_cache=clock_cache) == 1
+
+        # 4. SAFETY_RESCAN_SECONDS forces rescan even with unchanged files.
+        monkeypatch.setattr(broker_events, "SAFETY_RESCAN_SECONDS", 0.0)
+        orig_read_text = Path.read_text
+        reads = 0
+
+        def count_reads(self: Path, *args, **kwargs):
+            nonlocal reads
+            if self == non_utf8:
+                reads += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", count_reads)
+        recover_signed_inbox(bus, disp, skip_cache=skip_cache)
+        recover_signed_inbox(bus, disp, skip_cache=skip_cache)
+        assert reads >= 2
+        monkeypatch.setattr(Path, "read_text", orig_read_text)
+
+        # 5. WakeQueue._box_fingerprint returns fixed-size SHA-256 digest and enforces cache cap.
+        wq = WakeQueue(bus, dispatch=lambda *_: "forwarded")
+        fp = wq._box_fingerprint(recipient)
+        assert isinstance(fp, str) and len(fp) == 64
+        monkeypatch.setattr(wake, "MAX_SETTLED_BOX_CACHE_ENTRIES", 1)
+        for i in range(3):
+            wq._put_settled_box(f"codex:00000000-0000-4000-8000-00000000010{i}", ("d", "", 0.0))
+        assert len(wq._settled_box_cache) == 1
+        monkeypatch.setattr(wake, "MAX_SETTLED_BOX_CACHE_ENTRIES", 8192)
+
+        # 6. WakeQueue SAFETY_RESCAN_SECONDS forces rescan.
+        bus_reads: list[str] = []
+        orig_bus_read = bus.read
+        bus.read = lambda addr, *a, **kw: (bus_reads.append(addr), orig_bus_read(addr, *a, **kw))[1]  # type: ignore[method-assign]
+        monkeypatch.setattr(wake, "SAFETY_RESCAN_SECONDS", 300.0)
+        wq2 = WakeQueue(bus, dispatch=lambda *_: "forwarded")
+        wq2.recover()
+        bus_reads.clear()
+        wq2.recover()
+        assert bus_reads == []
+        monkeypatch.setattr(wake, "SAFETY_RESCAN_SECONDS", 0.0)
+        wq2.recover()
+        assert recipient in bus_reads
+    finally:
+        disp.close()
+
+
+def test_wake_recover_rearm_and_ctime_invalidation(tmp_path: Path) -> None:
+    bus, disp, sender, recipient = _make_env(tmp_path)
+    try:
+        rt, sid = recipient.split(":", 1)
+        box = bus.layout.inbox_dir / rt / sid
+        res = bus.send(sender, recipient, "rearm-me", "corr-rearm", ttl=3600, hop=1, broker_wake=True)
+        mid = res["delivered"][recipient]
+        env_path = box / f"{mid}.json"
+        orig_st = env_path.stat()
+        valid_bytes = env_path.read_bytes()
+
+        # Simulate rejected wake so it settles into cache, then rearm_locked() must bypass cache.
+        calls = 0
+
+        def reject_then_forward(_to: str, _s: str, _mid: str) -> str:
+            nonlocal calls
+            calls += 1
+            return "queue-rejected" if calls == 1 else "forwarded"
+
+        wq = WakeQueue(bus, dispatch=reject_then_forward)
+        wq.recover()
+        assert calls == 1
+        assert recipient in wq._settled_box_cache
+
+        wq.rearm_locked(sender, mid)
+        wq.recover()
+        assert calls == 2
+
+        # _box_fingerprint must change when content changes with mtime preserved via ctime_ns.
+        fp_before = wq._box_fingerprint(recipient)
+        time.sleep(0.005)
+        env_path.write_bytes(b" " * len(valid_bytes))
+        os.utime(env_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        fp_after = wq._box_fingerprint(recipient)
+        assert fp_after != fp_before
+        env_path.write_bytes(valid_bytes)
+        os.utime(env_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
     finally:
         disp.close()
