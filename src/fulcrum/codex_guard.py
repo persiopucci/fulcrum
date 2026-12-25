@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from fulcrum.core.identity import parse_address
 from fulcrum.events_store import Tx, open_private_sqlite
 
 CodexTargetKind = Literal["local", "durable", "unknown", "ambiguous"]
@@ -22,6 +24,19 @@ CODEX_GUARD_REASONS: dict[str, str] = {
 }
 FROZEN_CODEX_REASONS: frozenset[str] = frozenset(CODEX_GUARD_REASONS.values())
 _CORRUPT_WAKE_STATE_SENTINEL: tuple[str, str] = ("*", "*")
+_WAKE_UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+_WAKE_TARGET_RE = re.compile(r"^(?:agy|codex):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+_ALLOWED_WAKE_STATUSES: frozenset[str] = frozenset(
+    {"uncertain", "retry", "exhausted", "rejected", "forwarded", "queue-accepted"}
+)
+_ALLOWED_WAKE_RECEIPT_KEYS: frozenset[str] = frozenset(
+    {
+        "status", "attempts", "expires", "attempted_at", "rearmed",
+        "to", "sender", "correlation", "finished_at", "due",
+        "adapter_outcome", "ack_checked_at", "unconfirmed_at",
+        "resume_requested", "stderr_present",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -96,6 +111,20 @@ def _is_finite_number(val: object) -> bool:
     return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
 
 
+def _is_valid_sender(sender: object) -> bool:
+    if not isinstance(sender, str) or not sender:
+        return False
+    try:
+        rt, sid = parse_address(sender)
+    except ValueError:
+        return False
+    if f"{rt}:{sid}" != sender or rt == "human":
+        return False
+    if rt == "muse" and sender != "muse:mewie":
+        return False
+    return True
+
+
 def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, object]] | None:
     """Read and strictly validate wake-dispatch.json; return None on any read, UTF-8, JSON, or schema error."""
     try:
@@ -106,23 +135,23 @@ def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, objec
         return None
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
     for mid, entry in data.items():
         if (
             not isinstance(mid, str)
-            or not mid
+            or not _WAKE_UUID_RE.fullmatch(mid)
             or not isinstance(entry, dict)
+            or not (set(entry) <= _ALLOWED_WAKE_RECEIPT_KEYS)
             or not isinstance(entry.get("to"), str)
-            or not entry["to"]
-            or not isinstance(entry.get("sender"), str)
-            or not entry["sender"]
+            or not _WAKE_TARGET_RE.fullmatch(entry["to"])
+            or not _is_valid_sender(entry.get("sender"))
             or not isinstance(entry.get("correlation"), str)
             or not entry["correlation"]
             or not isinstance(entry.get("status"), str)
-            or not entry["status"]
+            or entry["status"] not in _ALLOWED_WAKE_STATUSES
             or isinstance(entry.get("attempts"), bool)
             or not isinstance(entry.get("attempts"), int)
             or entry["attempts"] < 0
@@ -133,12 +162,21 @@ def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, objec
         status = entry["status"]
         if status == "retry" and not _is_finite_number(entry.get("due")):
             return None
-        if status in ("forwarded", "queue-accepted") and not _is_finite_number(entry.get("finished_at")):
+        if status in ("forwarded", "queue-accepted", "exhausted", "rejected") and not _is_finite_number(
+            entry.get("finished_at")
+        ):
+            return None
+        if status == "retry" and not entry.get("rearmed") and not _is_finite_number(entry.get("finished_at")):
             return None
         for opt_num in ("due", "finished_at", "ack_checked_at", "unconfirmed_at"):
             if opt_num in entry and not _is_finite_number(entry[opt_num]):
                 return None
-        if "rearmed" in entry and not isinstance(entry["rearmed"], bool):
+        for opt_bool in ("rearmed", "resume_requested", "stderr_present"):
+            if opt_bool in entry and not isinstance(entry[opt_bool], bool):
+                return None
+        if "adapter_outcome" in entry and (
+            not isinstance(entry["adapter_outcome"], str) or not entry["adapter_outcome"]
+        ):
             return None
     return data
 

@@ -643,6 +643,11 @@ def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(
         b'{"m": "\xc3',
         b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "retry"}}',
         b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": NaN, "status": "forwarded", "finished_at": 1.0}}',
+        b'{"00000000-0000-4000-8000-000000000001": {"to": "corrupt-no-colon", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded", "finished_at": 1.0}}',
+        b'{"m": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded", "finished_at": 1.0}}',
+        b'{"00000000-0000-4000-8000-000000000001": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "bogus", "finished_at": 1.0}}',
+        b'{"00000000-0000-4000-8000-000000000001": {"to": "codex:00000000-0000-4000-8000-000000000011", "sender": "agy:00000000-0000-4000-8000-000000000099", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "rejected"}}',
+        b"{" * 2000,
     ],
 )
 def test_defect2_corrupt_wake_state_fails_closed_without_crash(
