@@ -176,6 +176,8 @@ def confirm(prompt):
 
 
 class Bus:
+    _supports_peers_arg = True
+
     def __init__(self, layout):
         _require_cryptography()
         self.layout = layout
@@ -509,9 +511,10 @@ class Bus:
         after=None,
         signer=None,
         _locked=False,
+        _peers=None,
     ):
         key = signer if address == MEWIE and signer else self.authenticate(address)
-        peers = self.peers()
+        peers = self.peers() if _peers is None else _peers
         rt, sid = parse_address(address)
         box = self.layout.inbox_dir / rt / sid
         result = []

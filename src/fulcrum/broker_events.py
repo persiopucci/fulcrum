@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import socket
 import sqlite3
 import threading
@@ -262,15 +264,54 @@ class BrokerEventsBridge:
         pulse_wake_socket(self.bus.root, dgram_sock=self._get_dgram_sock())
 
 
-def recover_signed_inbox(bus: Any, disp: EventDispatcher, *, now: float | None = None) -> int:
+MAX_SKIP_CACHE_ENTRIES = 8192
+SAFETY_RESCAN_SECONDS = 300.0
+SkipCacheKey = tuple[int, int, int, int, tuple[int, int, int, int] | None, str]
+SkipCacheEntry = tuple[SkipCacheKey, float, float | None]
+
+
+def _put_skip_cache(
+    cache: dict[str, SkipCacheEntry],
+    key: str,
+    val: SkipCacheEntry,
+) -> None:
+    if key in cache:
+        cache.pop(key, None)
+    else:
+        while len(cache) >= MAX_SKIP_CACHE_ENTRIES:
+            cache.pop(next(iter(cache)), None)
+    cache[key] = val
+
+
+def _ack_fingerprint(bus_root: Path, rt: str, sid: str, mid: str) -> tuple[int, int, int, int] | None:
+    try:
+        st = (bus_root / "acks" / rt / sid / f"{mid}.json").stat()
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        return ()  # type: ignore[return-value]
+    except OSError:
+        return None
+
+
+def recover_signed_inbox(
+    bus: Any,
+    disp: EventDispatcher,
+    *,
+    now: float | None = None,
+    skip_cache: dict[str, Any] | None = None,
+) -> int:
     """Reconcile any unread signed bus.v1 envelopes on disk not yet recorded in dispatch.sqlite3."""
     from fulcrum.bus import InvalidSignature, verify_delivery
 
     ts = time.time() if now is None else float(now)
+    now_mono = time.monotonic()
     inbox_dir: Path = bus.layout.inbox_dir
     if not inbox_dir.is_dir():
         return 0
     peers = bus.peers()
+    peers_digest = hashlib.sha256(
+        json.dumps(sorted(peers.items()), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     gemini_root = bus.layout.home / ".gemini"
     with disp._lock:
         assert disp.conn is not None
@@ -278,36 +319,102 @@ def recover_signed_inbox(bus: Any, disp: EventDispatcher, *, now: float | None =
             (str(r[0]), str(r[1]))
             for r in disp.conn.execute("SELECT message_id, recipient FROM dispatches WHERE event_type = 'wake'")
         }
+    seen_paths: set[str] | None = set() if skip_cache is not None else None
     recovered = 0
-    for rt_dir in sorted(inbox_dir.iterdir()):
-        if rt_dir.is_symlink() or not rt_dir.is_dir():
+    try:
+        rt_entries = sorted(os.scandir(inbox_dir), key=lambda e: e.name)
+    except OSError:
+        return 0
+    for rt_entry in rt_entries:
+        try:
+            if rt_entry.is_symlink() or not rt_entry.is_dir(follow_symlinks=False):
+                continue
+            box_entries = sorted(os.scandir(rt_entry.path), key=lambda e: e.name)
+        except OSError:
             continue
-        for box in sorted(rt_dir.iterdir()):
-            if box.is_symlink() or not box.is_dir():
-                continue
-            addr = f"{rt_dir.name}:{box.name}"
-            if addr not in peers:
-                continue
-            for env_path in box.glob("*.json"):
-                if env_path.is_symlink() or not env_path.is_file():
+        for box_entry in box_entries:
+            try:
+                if box_entry.is_symlink() or not box_entry.is_dir(follow_symlinks=False):
                     continue
-                mid = env_path.stem
-                if (mid, addr) in known:
+            except OSError:
+                continue
+            addr = f"{rt_entry.name}:{box_entry.name}"
+            peer_key = peers.get(addr)
+            if not peer_key:
+                continue
+            try:
+                file_entries = list(os.scandir(box_entry.path))
+            except OSError:
+                continue
+            for env_entry in file_entries:
+                if not env_entry.name.endswith(".json"):
                     continue
                 try:
-                    raw = json.loads(env_path.read_text(encoding="utf-8"))
-                    frame = verify_delivery(raw, addr, mid, peers)
-                except (OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature):
+                    if env_entry.is_symlink() or not env_entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
                     continue
-                if frame.get("recipient_identity") != peers.get(addr):
+                mid = env_entry.name[:-5]
+                if (mid, addr) in known:
+                    continue
+                env_path_str = env_entry.path
+                try:
+                    st = env_entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                ack_fp = _ack_fingerprint(bus.root, rt_entry.name, box_entry.name, mid)
+                cache_key: SkipCacheKey = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, ack_fp, peers_digest)
+                if skip_cache is not None:
+                    assert seen_paths is not None
+                    seen_paths.add(env_path_str)
+                    cached = skip_cache.get(env_path_str)
+                    if cached is not None:
+                        c_key, c_mono, c_wall = cached
+                        wall_ok = c_wall is None or ts >= c_wall
+                        if c_key == cache_key and (now_mono - c_mono) < SAFETY_RESCAN_SECONDS and wall_ok:
+                            skip_cache.pop(env_path_str, None)
+                            skip_cache[env_path_str] = cached
+                            continue
+                try:
+                    raw_text = Path(env_path_str).read_text(encoding="utf-8")
+                except UnicodeError:
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
+                    continue
+                except OSError:
+                    # Transient I/O or permission errors must never be permanently negative-cached.
+                    continue
+                try:
+                    raw = json.loads(raw_text)
+                    frame = verify_delivery(raw, addr, mid, peers)
+                except (ValueError, KeyError, TypeError, OverflowError, InvalidSignature):
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
+                    continue
+                if frame.get("recipient_identity") != peer_key:
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 if float(frame["expires_at_epoch"]) <= ts:
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, ts))
                     continue
-                if raw.get("acked") or (frame.get("ack_policy") == "signed-v1" and bus.acknowledgment(addr, addr, mid)):
+                if raw.get("acked"):
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
+                    continue
+                if frame.get("ack_policy") == "signed-v1" and bus.acknowledgment(addr, addr, mid):
+                    if skip_cache is not None and ack_fp is not None and len(ack_fp) == 4:
+                        # Cache external-ACK skips only when a present receipt stat matches before and after lookup.
+                        ack_fp_after = _ack_fingerprint(bus.root, rt_entry.name, box_entry.name, mid)
+                        if ack_fp_after == ack_fp:
+                            _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 try:
                     route = route_for_runtime_address(addr, gemini_root=gemini_root)
                 except ValueError:
+                    if skip_cache is not None:
+                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 policy = str(frame.get("notification_policy") or "queue")
                 is_reply = bool(frame.get("in_reply_to"))
@@ -330,5 +437,10 @@ def recover_signed_inbox(bus: Any, disp: EventDispatcher, *, now: float | None =
                     signal=True,
                     now=ts,
                 )
+                if skip_cache is not None:
+                    skip_cache.pop(env_path_str, None)
                 recovered += 1
+    if skip_cache is not None and seen_paths is not None:
+        for stale_key in [k for k in skip_cache if k not in seen_paths]:
+            skip_cache.pop(stale_key, None)
     return recovered
