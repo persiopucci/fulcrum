@@ -105,11 +105,23 @@ def local_wake_claimed_ids_ro(wake_state_path: Path) -> set[tuple[str, str]]:
         return {_CORRUPT_WAKE_STATE_SENTINEL}
     if not isinstance(data, dict):
         return {_CORRUPT_WAKE_STATE_SENTINEL}
-    return {
-        (str(mid), str(entry.get("to", "")))
-        for mid, entry in data.items()
-        if isinstance(entry, dict)
-    }
+    result: set[tuple[str, str]] = set()
+    for mid, entry in data.items():
+        if (
+            not isinstance(mid, str)
+            or not mid
+            or not isinstance(entry, dict)
+            or not isinstance(entry.get("to"), str)
+            or not entry["to"]
+        ):
+            return {_CORRUPT_WAKE_STATE_SENTINEL}
+        result.add((mid, entry["to"]))
+    return result
+
+
+def is_wake_state_corrupt(claimed: set[tuple[str, str]]) -> bool:
+    """Return True if wake-dispatch.json was unreadable or malformed."""
+    return _CORRUPT_WAKE_STATE_SENTINEL in claimed
 
 
 def is_claimed_local(claimed: set[tuple[str, str]], message_id: str, recipient: str) -> bool:
@@ -154,8 +166,13 @@ def resolve_codex_decision(
     claimed_local: bool,
     codex_classifier: Callable[[str], str] | None,
     modes: dict[str, str],
+    corrupt_wake_state: bool = False,
 ) -> tuple[DeliveryDecision, str | None, bool]:
     """Resolve (decision, persist_guard, should_freeze_existing) for a Codex wake envelope."""
+    if corrupt_wake_state:
+        route = persisted[0] if persisted is not None else "codex_remote"
+        dec = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"), "ambiguous", "codex_target_ambiguous")
+        return dec, "codex_target_ambiguous", persisted is not None
     frozen_outcomes = ("codex_target_unknown", "codex_target_ambiguous")
     if codex_classifier is not None:
         kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
@@ -172,6 +189,9 @@ def resolve_codex_decision(
         persist_guard = CODEX_GUARD_REASONS[kind] if kind in ("unknown", "ambiguous") else None
         wake_guard = CODEX_GUARD_REASONS[kind] if kind != "local" else None
         return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, wake_guard), persist_guard, False
+    if claimed_local and persisted is not None and persisted[0] != "codex_local":
+        dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "ambiguous", "codex_target_ambiguous")
+        return dec, "codex_target_ambiguous", True
     if persisted is not None and persisted[2] in frozen_outcomes:
         f_reason = persisted[2]
         f_kind = "unknown" if f_reason == "codex_target_unknown" else "ambiguous"
@@ -188,38 +208,47 @@ def verify_queued_codex_routes(
     lock: threading.RLock,
     codex_classifier: Callable[[str], str] | None,
 ) -> int:
-    """Freeze queued Codex rows whose persisted route disagrees with the current classifier."""
-    if codex_classifier is None:
-        return 0
+    """Freeze queued Codex rows that conflict with the classifier or local wake-dispatch state."""
     with lock:
         rows = conn.execute(
             """
-            SELECT d.id, d.recipient, d.route
-            FROM dispatches d
-            JOIN routes r ON r.route = d.route
-            WHERE r.mode IN ('observe', 'active')
-              AND d.state = 'queued'
-              AND d.route IN ('codex_local', 'codex_remote')
-              AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
+            SELECT id, message_id, recipient, route
+            FROM dispatches
+            WHERE state = 'queued'
+              AND route IN ('codex_local', 'codex_remote')
+              AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')
             """
         ).fetchall()
-    if not rows:
+        if not rows:
+            return 0
+        db_rows = conn.execute("PRAGMA database_list").fetchall()
+    main_db = next((str(r[2]) for r in db_rows if str(r[1]) == "main" and r[2]), "")
+    claimed = local_wake_claimed_ids_ro(Path(main_db).parent / "wake-dispatch.json") if main_db else set()
+    corrupt_wake = is_wake_state_corrupt(claimed)
+    if codex_classifier is None and not corrupt_wake and not claimed:
         return 0
     kind_by_recipient: dict[str, CodexTargetKind] = {}
     conflict_ids: list[int] = []
     for row in rows:
+        row_id = int(row["id"])
+        mid = str(row["message_id"])
         recipient = str(row["recipient"])
-        if recipient not in kind_by_recipient:
-            kind_by_recipient[recipient] = classify_codex_target(
-                recipient,
-                codex_classifier=codex_classifier,
+        route = str(row["route"])
+        if corrupt_wake or (route == "codex_remote" and (mid, recipient) in claimed):
+            conflict_ids.append(row_id)
+            continue
+        if codex_classifier is not None:
+            if recipient not in kind_by_recipient:
+                kind_by_recipient[recipient] = classify_codex_target(
+                    recipient,
+                    codex_classifier=codex_classifier,
+                )
+            kind = kind_by_recipient[recipient]
+            expected_route = (
+                "codex_local" if kind == "local" else ("codex_remote" if kind == "durable" else None)
             )
-        kind = kind_by_recipient[recipient]
-        expected_route = (
-            "codex_local" if kind == "local" else ("codex_remote" if kind == "durable" else None)
-        )
-        if expected_route is None or expected_route != str(row["route"]):
-            conflict_ids.append(int(row["id"]))
+            if expected_route is None or expected_route != route or (kind != "local" and (mid, recipient) in claimed):
+                conflict_ids.append(row_id)
     if not conflict_ids:
         return 0
     frozen = 0

@@ -16,6 +16,9 @@ from fulcrum.broker_events import (
 from fulcrum.codex_guard import (
     FROZEN_CODEX_REASONS,
     classify_codex_target,
+    is_claimed_local,
+    is_wake_state_corrupt,
+    local_wake_claimed_ids_ro,
     persisted_codex_routes_ro,
 )
 from fulcrum.storage import StorageLayout
@@ -205,6 +208,8 @@ def plan(
         dispatch_db,
         [m["message_id"] for m in unread if str(m.get("to", "")).startswith("codex:")],
     )
+    claimed_local = local_wake_claimed_ids_ro(bus_dir / "wake-dispatch.json")
+    corrupt_wake = is_wake_state_corrupt(claimed_local)
     codex_kind_by_to: dict[str, str] = {}
     grok_names = cfg["grok_names"]
     unenrolled = 0
@@ -221,6 +226,11 @@ def plan(
             continue
         resolved_route: str | None = None
         if msg["to"].startswith("codex:"):
+            if corrupt_wake:
+                excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
+                continue
+            if is_claimed_local(claimed_local, msg["message_id"], msg["to"]):
+                continue
             p_entry = persisted_codex.get((msg["message_id"], msg["to"]))
             if codex_classifier is not None:
                 if msg["to"] not in codex_kind_by_to:

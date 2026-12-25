@@ -153,11 +153,16 @@ class Router:
                 result["notification"] = "inbox"
                 result["wake_status"] = decision.guard_reason
             elif broker_wake_target(target):
-                status, _ = self.wakes.attempt(
-                    target,
-                    message_id,
-                    _trusted_local=(decision.route == "codex_local"),
-                )
+                try:
+                    status, _ = self.wakes.attempt(
+                        target,
+                        message_id,
+                        _trusted_local=(decision.route == "codex_local"),
+                    )
+                except sqlite3.Error:
+                    result["notification"] = "events-error"
+                    result["wake_status"] = "events-error"
+                    return result
                 result["notification"] = status if status in {"forwarded", "queue-accepted"} else "inbox"
                 result["wake_status"] = status
             else:

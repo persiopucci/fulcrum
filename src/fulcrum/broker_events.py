@@ -22,6 +22,7 @@ from fulcrum.codex_guard import (
     freeze_codex_conflict_conn,
     freeze_codex_conflict_db,
     is_claimed_local,
+    is_wake_state_corrupt,
     local_wake_claimed_ids_ro,
     persisted_codex_routes_ro,
     resolve_codex_decision,
@@ -46,6 +47,7 @@ __all__ = [
     "freeze_codex_conflict_conn",
     "freeze_codex_conflict_db",
     "is_claimed_local",
+    "is_wake_state_corrupt",
     "local_wake_claimed_ids_ro",
     "persisted_codex_routes_ro",
     "pulse_wake_socket",
@@ -157,7 +159,7 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
             placeholders = ",".join("?" for _ in chunk)
             sql = (
                 f"SELECT message_id FROM dispatches WHERE message_id IN ({placeholders}) "
-                "AND (state IN ('adapter_accepted', 'native_started', 'acked', 'replied') "
+                "AND (state IN ('attempting', 'adapter_accepted', 'native_started', 'acked', 'replied') "
                 "OR outcome_reason IN ('refused', 'max_attempts', 'uncertain', 'uncertain_exhausted', "
                 "'suppressed_silent', 'max_hops', 'expired', 'revoked', "
                 "'codex_target_unknown', 'codex_target_ambiguous', 'durable_no_submitter'))"
@@ -211,6 +213,7 @@ class BrokerEventsBridge:
         if target in ("all", "broadcast"):
             return None
         modes = read_route_modes_ro(self.db_path)
+        handled = message_id in event_handled_message_ids_ro(self.db_path, [message_id])
         if target.startswith("codex:"):
             persisted = persisted_codex_routes_ro(self.db_path, [message_id]).get((message_id, target))
             claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
@@ -221,15 +224,20 @@ class BrokerEventsBridge:
                 claimed_local=is_claimed_local(claimed, message_id, target),
                 codex_classifier=self.codex_classifier,
                 modes=modes,
+                corrupt_wake_state=is_wake_state_corrupt(claimed),
             )
             if should_freeze:
                 self.freeze_conflict(message_id, target)
+            if decision.guard_reason is None and decision.mode != "active" and handled:
+                return DeliveryDecision(message_id, target, decision.route, decision.mode, decision.codex_kind, "events-handled")
             return decision
         try:
             route = route_for_runtime_address(target, gemini_root=self.gemini_root)
         except ValueError:
             return None
-        return DeliveryDecision(message_id, target, route, modes.get(route, "legacy"))
+        mode = modes.get(route, "legacy")
+        guard = "events-handled" if (mode != "active" and handled) else None
+        return DeliveryDecision(message_id, target, route, mode, None, guard)
 
     def close(self) -> None:
         with self._lock:
@@ -291,6 +299,7 @@ class BrokerEventsBridge:
                 claimed_local=is_claimed_local(claimed, message_id, recipient),
                 codex_classifier=self.codex_classifier,
                 modes=modes,
+                corrupt_wake_state=is_wake_state_corrupt(claimed),
             )
             route = decision.route
         else:
@@ -408,7 +417,9 @@ def recover_signed_inbox(
         json.dumps(sorted(peers.items()), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     gemini_root = bus.layout.home / ".gemini"
+    effective_clf = codex_classifier if codex_classifier is not None else getattr(disp, "_codex_classifier", None)
     claimed_local = local_wake_claimed_ids_ro(bus.root / "wake-dispatch.json")
+    corrupt_wake = is_wake_state_corrupt(claimed_local)
     codex_kind_by_addr: dict[str, CodexTargetKind] = {}
     with disp._lock:
         assert disp.conn is not None
@@ -508,26 +519,32 @@ def recover_signed_inbox(
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 guard_reason: str | None = None
-                if addr.startswith("codex:") and codex_classifier is not None:
-                    if addr not in codex_kind_by_addr:
-                        codex_kind_by_addr[addr] = classify_codex_target(addr, codex_classifier=codex_classifier)
-                    kind = codex_kind_by_addr[addr]
-                    route = "codex_local" if kind == "local" else "codex_remote"
-                    if is_claimed_local(claimed_local, mid, addr) and kind != "local":
+                if addr.startswith("codex:"):
+                    if corrupt_wake:
+                        route = "codex_remote"
                         guard_reason = "codex_target_ambiguous"
-                    elif kind in ("unknown", "ambiguous"):
-                        guard_reason = CODEX_GUARD_REASONS[kind]
+                    elif effective_clf is not None:
+                        if addr not in codex_kind_by_addr:
+                            codex_kind_by_addr[addr] = classify_codex_target(addr, codex_classifier=effective_clf)
+                        kind = codex_kind_by_addr[addr]
+                        route = "codex_local" if kind == "local" else "codex_remote"
+                        if (mid, addr) in claimed_local:
+                            guard_reason = "codex_target_ambiguous" if kind != "local" else "legacy_owned"
+                        elif kind in ("unknown", "ambiguous"):
+                            guard_reason = CODEX_GUARD_REASONS[kind]
+                    else:
+                        route = "codex_local"
+                        if (mid, addr) in claimed_local:
+                            guard_reason = "legacy_owned"
                 else:
                     try:
-                        route = route_for_runtime_address(
-                            addr,
-                            gemini_root=gemini_root,
-                            codex_classifier=codex_classifier,
-                        )
+                        route = route_for_runtime_address(addr, gemini_root=gemini_root)
                     except ValueError:
                         if skip_cache is not None:
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                         continue
+                    if corrupt_wake or (mid, addr) in claimed_local:
+                        guard_reason = "legacy_owned"
                 policy = str(frame.get("notification_policy") or "queue")
                 is_reply = bool(frame.get("in_reply_to"))
                 target = DispatchTarget(

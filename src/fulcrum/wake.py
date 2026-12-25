@@ -160,19 +160,53 @@ class WakeQueue:
         finally:
             self.codex_slot.release()
 
+    def _read_valid_state(self):
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        for mid, entry in data.items():
+            if (
+                not isinstance(mid, str)
+                or not mid
+                or not isinstance(entry, dict)
+                or not isinstance(entry.get("to"), str)
+                or not entry["to"]
+                or isinstance(entry.get("expires"), bool)
+                or not isinstance(entry.get("expires"), (int, float))
+                or not isinstance(entry.get("status"), str)
+            ):
+                return None
+        return data
+
     def state(self):
-        if self.path.exists():
-            return json.loads(self.path.read_text())
-        return {}
+        data = self._read_valid_state()
+        if data is None:
+            raise ValueError("Corrupt wake dispatch state")
+        return data
 
     def attempt(self, target, message_id, *, _trusted_local=False):
         """Claim a signed unread message before any external dispatch attempt."""
-        if target.startswith("codex:") and not _trusted_local:
-            dispatch_db = self.bus.root / "dispatch.sqlite3"
+        dispatch_db = self.bus.root / "dispatch.sqlite3"
+        if self._read_valid_state() is None:
+            if target.startswith("codex:"):
+                freeze_codex_conflict_db(dispatch_db, message_id, target)
+                return "codex_target_ambiguous", False
+            return "wake-state-error", False
+        route_modes = read_route_modes_ro(dispatch_db)
+        if target.startswith("codex:"):
             persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
             if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
                 return persisted[2], False
-            if self.codex_classifier is not None:
+            if not _trusted_local and self.codex_classifier is not None:
                 kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
                 c_route = "codex_local" if kind == "local" else "codex_remote"
                 if persisted is not None and persisted[0] != c_route:
@@ -181,7 +215,21 @@ class WakeQueue:
                 if kind != "local":
                     return CODEX_GUARD_REASONS[kind], False
             elif persisted is not None and persisted[0] != "codex_local":
+                if _trusted_local:
+                    freeze_codex_conflict_db(dispatch_db, message_id, target)
+                    return "codex_target_ambiguous", False
                 return "durable_no_submitter", False
+            if route_modes.get("codex_local") == "active":
+                return "events-active", False
+        else:
+            try:
+                r_name = route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+                if route_modes.get(r_name) == "active":
+                    return "events-active", False
+            except ValueError:
+                pass
+        if message_id in event_handled_message_ids_ro(dispatch_db, [message_id]):
+            return "events-handled", False
         with self.bus.layout.transaction(self.bus.root):
             if target not in self.bus.peers():
                 return "revoked", False
@@ -255,14 +303,32 @@ class WakeQueue:
         ):
             raise ValueError("No stopped wake eligible for rearming")
         target = entry["to"]
+        dispatch_db = self.bus.root / "dispatch.sqlite3"
         if target.startswith("codex:"):
-            dispatch_db = self.bus.root / "dispatch.sqlite3"
             persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
-            if persisted is not None and (persisted[0] != "codex_local" or persisted[2] in FROZEN_CODEX_REASONS):
+            if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
+                raise ValueError("No stopped wake eligible for rearming")
+            if persisted is not None and persisted[0] != "codex_local":
+                freeze_codex_conflict_db(dispatch_db, message_id, target)
                 raise ValueError("No stopped wake eligible for rearming")
             if self.codex_classifier is not None:
                 if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
+                    freeze_codex_conflict_db(dispatch_db, message_id, target)
                     raise ValueError("No stopped wake eligible for rearming")
+        if message_id in event_handled_message_ids_ro(dispatch_db, [message_id]):
+            raise ValueError("No stopped wake eligible for rearming")
+        route_modes = read_route_modes_ro(dispatch_db)
+        try:
+            r_name = (
+                "codex_local"
+                if target.startswith("codex:")
+                else route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+            )
+            if route_modes.get(r_name) == "active":
+                raise ValueError("No stopped wake eligible for rearming")
+        except ValueError as exc:
+            if str(exc) == "No stopped wake eligible for rearming":
+                raise
         messages = self.bus.read(target, message_id=message_id) if target in self.bus.peers() else []
         if (
             not messages or messages[0].get("wake_owner") != "broker"
@@ -275,6 +341,9 @@ class WakeQueue:
         return {"message_id": message_id, "status": "retry"}
 
     def recover(self):
+        if self._read_valid_state() is None:
+            print(json.dumps(dict(event="broker_wake_recovery_error", error="CorruptWakeState")), flush=True)
+            return
         now = time.time()
         with self.bus.layout.transaction(self.bus.root):
             state = self.state()

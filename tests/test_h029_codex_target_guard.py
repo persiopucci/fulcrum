@@ -100,11 +100,7 @@ def _wire_spy_adapters(
         return AdapterResult(outcome="accepted", reason="spy_remote_accepted")
 
     local_adapter = CodexDesktopAdapter(submitter=_local_submit)
-    remote_adapter = (
-        CodexRemoteAdapter(authorized_endpoint=remote_endpoint, submitter=_remote_submit)
-        if remote_endpoint
-        else CodexRemoteAdapter()
-    )
+    remote_adapter = CodexRemoteAdapter(authorized_endpoint=remote_endpoint, submitter=_remote_submit)
     disp._adapters["codex_local"] = _SpyAdapter(local_adapter, local_entries)
     disp._adapters["codex_remote"] = _SpyAdapter(remote_adapter, remote_entries)
 
@@ -153,7 +149,14 @@ def test_nonlocal_codex_guarded_across_delivery_recovery_and_rollback(
     router = Router(bus, codex_classifier=_fixture_classifier)
     router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
     disp = router.events._dispatcher()
-    _wire_spy_adapters(disp, local_calls, remote_calls, local_entries, remote_entries)
+    _wire_spy_adapters(
+        disp,
+        local_calls,
+        remote_calls,
+        local_entries,
+        remote_entries,
+        remote_endpoint=("https://127.0.0.1:9/authorized" if target in (UNKNOWN, AMBIGUOUS) else None),
+    )
     try:
         disp.set_route_mode("codex_local", mode)
         disp.set_route_mode("codex_remote", mode)
@@ -558,5 +561,229 @@ def test_single_pass_classification_prevents_local_to_durable_drift(tmp_path: Pa
         rec2 = disp.get_record(mid2, DURABLE)
         assert rec2 is not None
         assert rec2["route"] == "codex_remote"
+    finally:
+        router.events.close()
+
+
+def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(tmp_path: Path) -> None:
+    bus = _setup_bus(tmp_path)
+    local_calls: list[tuple[str, str]] = []
+    remote_calls: list[tuple[str, str]] = []
+    local_entries: list[tuple[str, str]] = []
+    remote_entries: list[tuple[str, str]] = []
+
+    def fake_local(to: str, _s: str, mid: str) -> str:
+        local_calls.append((to, mid))
+        return "queue-accepted"
+
+    router = Router(bus, codex_classifier=_fixture_classifier)
+    router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
+    disp = router.events._dispatcher()
+    _wire_spy_adapters(
+        disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
+    )
+    try:
+        # (a) active -> accepted -> revert -> direct attempt & standalone _dispatch_wake refuse replay.
+        disp.set_route_mode("codex_local", "active")
+        out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "once", "correlation": "c-d1a", "wake": True})
+        mid = out["delivered"][LOCAL]
+        assert disp.run_once(worker_id="w1") == 1
+        assert local_calls == [(LOCAL, mid)]
+        disp.revert_route("codex_local")
+        assert router.wakes.attempt(LOCAL, mid) == ("events-handled", False)
+        out_split = router._dispatch_wake(SENDER, LOCAL, "c-d1a", {"notification_policy": "wake", "delivered": {LOCAL: mid}})
+        assert out_split["notification"] == "inbox"
+        assert out_split["wake_status"] == "events-handled"
+        assert local_calls == [(LOCAL, mid)]
+        assert remote_calls == []
+
+        # (b) concurrent worker freeze blocks even _trusted_local=True attempt.
+        clf_flip = _SequenceClassifier(["local", "durable", "durable"])
+        router2 = Router(bus, codex_classifier=clf_flip)
+        router2.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=clf_flip)
+        disp2 = router2.events._dispatcher()
+        _wire_spy_adapters(
+            disp2, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
+        )
+        try:
+            disp2.set_route_mode("codex_local", "observe")
+            disp2.set_route_mode("codex_remote", "legacy")
+            sent = bus.send(SENDER, LOCAL, "race", "c-d1b", ttl=3600, hop=1, broker_wake=True)
+            mid2 = sent["delivered"][LOCAL]
+            router2.events.on_delivery(
+                SENDER, LOCAL, mid2, "c-d1b", 1, time.time(), time.time() + 3600, notification_policy="wake"
+            )
+            disp2.run_once(worker_id="w1")
+            rec2 = disp2.get_record(mid2, LOCAL)
+            assert rec2 is not None and rec2["outcome_reason"] == "codex_target_ambiguous"
+            assert router2.wakes.attempt(LOCAL, mid2, _trusted_local=True) == ("codex_target_ambiguous", False)
+            assert local_calls == [(LOCAL, mid)]
+            assert remote_calls == []
+        finally:
+            router2.events.close()
+    finally:
+        router.events.close()
+
+
+@pytest.mark.parametrize("corrupt_body", ["{bad", "[]", '{"m": null}'])
+def test_defect2_corrupt_wake_state_fails_closed_without_crash(tmp_path: Path, corrupt_body: str) -> None:
+    bus = _setup_bus(tmp_path)
+    local_calls: list[tuple[str, str]] = []
+    remote_calls: list[tuple[str, str]] = []
+    local_entries: list[tuple[str, str]] = []
+    remote_entries: list[tuple[str, str]] = []
+
+    def fake_local(to: str, _s: str, mid: str) -> str:
+        local_calls.append((to, mid))
+        return "queue-accepted"
+
+    wake_state = bus.root / "wake-dispatch.json"
+    wake_state.write_text(corrupt_body, encoding="utf-8")
+
+    router = Router(bus, codex_classifier=_fixture_classifier)
+    router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
+    disp = router.events._dispatcher()
+    _wire_spy_adapters(
+        disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
+    )
+    try:
+        disp.set_route_mode("codex_local", "active")
+        disp.set_route_mode("codex_remote", "active")
+        out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "corrupt", "correlation": "c-d2c", "wake": True})
+        mid = out["delivered"][LOCAL]
+        assert out["notification"] == "inbox"
+        assert out["wake_status"] == "codex_target_ambiguous"
+        router.wakes.recover()
+        disp.run_once(worker_id="w1")
+        assert wake_state.read_text(encoding="utf-8") == corrupt_body
+        state = new_state()
+        state["initialized"] = True
+        cfg = dict(DEFAULTS, agent_grace_seconds=0, agent_cooldown_seconds=0)
+        planned = plan(
+            [{"to": LOCAL, "message_id": mid, "from": SENDER, "created_epoch": time.time()}],
+            state,
+            cfg,
+            time.time(),
+            inbox=bus.layout.inbox_dir,
+            codex_classifier=_fixture_classifier,
+        )
+        assert planned["by_to"] == {}
+        assert local_calls == []
+        assert remote_calls == []
+        assert local_entries == []
+        assert remote_entries == []
+    finally:
+        router.events.close()
+
+
+def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: Path) -> None:
+    bus = _setup_bus(tmp_path)
+    local_calls: list[tuple[str, str]] = []
+    remote_calls: list[tuple[str, str]] = []
+    local_entries: list[tuple[str, str]] = []
+    remote_entries: list[tuple[str, str]] = []
+
+    def fake_local(to: str, _s: str, mid: str) -> str:
+        local_calls.append((to, mid))
+        return "queue-accepted"
+
+    wq = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
+    sent_loc = bus.send(SENDER, LOCAL, "legacy first", "c-d2-loc", ttl=3600, hop=1, broker_wake=True)
+    mid_loc = sent_loc["delivered"][LOCAL]
+    wq.recover()
+    assert local_calls == [(LOCAL, mid_loc)]
+
+    sent_dur = bus.send(SENDER, DURABLE, "dur unread", "c-d2-dur", ttl=3600, hop=1, broker_wake=True)
+    mid_dur = sent_dur["delivered"][DURABLE]
+
+    disp = EventDispatcher(
+        bus.root / "dispatch.sqlite3",
+        is_revoked=lambda a: a in bus.revoked_addresses(),
+        codex_classifier=_fixture_classifier,
+    )
+    _wire_spy_adapters(
+        disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
+    )
+    try:
+        disp.set_route_mode("codex_local", "active")
+        disp.set_route_mode("codex_remote", "legacy")
+        # Omit codex_classifier= so recover_signed_inbox inherits disp._codex_classifier.
+        assert recover_signed_inbox(bus, disp) == 2
+        disp.run_once(worker_id="w1")
+        rec_loc = disp.get_record(mid_loc, LOCAL)
+        rec_dur = disp.get_record(mid_dur, DURABLE)
+        assert rec_loc is not None and rec_loc["outcome_reason"] == "legacy_owned"
+        assert rec_dur is not None and rec_dur["route"] == "codex_remote"
+        assert local_calls == [(LOCAL, mid_loc)]
+        assert remote_calls == []
+    finally:
+        disp.close()
+
+
+def test_defect3_rearm_locked_freezes_dispatch_row_on_conflict(tmp_path: Path) -> None:
+    bus = _setup_bus(tmp_path)
+    clf = _SequenceClassifier(["local", "durable", "durable"])
+    local_calls: list[tuple[str, str]] = []
+
+    def reject_local(to: str, _s: str, mid: str) -> str:
+        local_calls.append((to, mid))
+        return "session-unresolved"
+
+    router = Router(bus, codex_classifier=clf)
+    router.wakes = WakeQueue(bus, dispatch=reject_local, codex_classifier=clf)
+    disp = router.events._dispatcher()
+    try:
+        disp.set_route_mode("codex_local", "observe")
+        disp.set_route_mode("codex_remote", "legacy")
+        out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "retry me", "correlation": "c-d3", "wake": True})
+        mid = out["delivered"][LOCAL]
+        assert out["wake_status"] == "rejected"
+        with pytest.raises(ValueError, match="No stopped wake eligible"):
+            router.route(SENDER, {"action": "wake-retry", "id": mid, "confirmed_not_forwarded": True})
+        rec = disp.get_record(mid, LOCAL)
+        assert rec is not None
+        assert rec["state"] == "persisted"
+        assert rec["outcome_reason"] == "codex_target_ambiguous"
+        assert local_calls == [(LOCAL, mid)]
+    finally:
+        router.events.close()
+
+
+def test_defect4_events_worker_freezes_legacy_codex_remote_conflict_before_wake_recover(tmp_path: Path) -> None:
+    bus = _setup_bus(tmp_path)
+    clf = _SequenceClassifier(["durable", "local", "local"])
+    local_calls: list[tuple[str, str]] = []
+    remote_calls: list[tuple[str, str]] = []
+    local_entries: list[tuple[str, str]] = []
+    remote_entries: list[tuple[str, str]] = []
+
+    def fake_local(to: str, _s: str, mid: str) -> str:
+        local_calls.append((to, mid))
+        return "queue-accepted"
+
+    router = Router(bus, codex_classifier=clf)
+    router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=clf)
+    disp = router.events._dispatcher()
+    _wire_spy_adapters(
+        disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
+    )
+    try:
+        disp.set_route_mode("codex_local", "observe")
+        disp.set_route_mode("codex_remote", "legacy")
+        out = router.route(SENDER, {"action": "send", "to": DURABLE, "body": "early worker", "correlation": "c-d4", "wake": True})
+        mid = out["delivered"][DURABLE]
+        # EventDispatcher runs before WakeQueue.recover (production timing on socket pulse).
+        disp.run_once(worker_id="w1")
+        rec = disp.get_record(mid, DURABLE)
+        assert rec is not None
+        assert rec["route"] == "codex_remote"
+        assert rec["state"] == "persisted"
+        assert rec["outcome_reason"] == "codex_target_ambiguous"
+        disp.set_route_mode("codex_remote", "active")
+        disp.run_once(worker_id="w1")
+        assert local_calls == []
+        assert remote_calls == []
+        assert local_entries == []
+        assert remote_entries == []
     finally:
         router.events.close()
