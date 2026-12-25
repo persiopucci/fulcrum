@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -91,21 +92,24 @@ def persisted_codex_routes_ro(
         conn.close()
 
 
-def local_wake_claimed_ids_ro(wake_state_path: Path) -> set[tuple[str, str]]:
-    """Return {(message_id, recipient)} claimed by local WakeQueue; fail closed on corrupt state."""
+def _is_finite_number(val: object) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, object]] | None:
+    """Read and strictly validate wake-dispatch.json; return None on any read, UTF-8, JSON, or schema error."""
     try:
         raw = wake_state_path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return set()
-    except OSError:
-        return {_CORRUPT_WAKE_STATE_SENTINEL}
+        return {}
+    except (OSError, ValueError):
+        return None
     try:
         data = json.loads(raw)
     except ValueError:
-        return {_CORRUPT_WAKE_STATE_SENTINEL}
+        return None
     if not isinstance(data, dict):
-        return {_CORRUPT_WAKE_STATE_SENTINEL}
-    result: set[tuple[str, str]] = set()
+        return None
     for mid, entry in data.items():
         if (
             not isinstance(mid, str)
@@ -113,10 +117,38 @@ def local_wake_claimed_ids_ro(wake_state_path: Path) -> set[tuple[str, str]]:
             or not isinstance(entry, dict)
             or not isinstance(entry.get("to"), str)
             or not entry["to"]
+            or not isinstance(entry.get("sender"), str)
+            or not entry["sender"]
+            or not isinstance(entry.get("correlation"), str)
+            or not entry["correlation"]
+            or not isinstance(entry.get("status"), str)
+            or not entry["status"]
+            or isinstance(entry.get("attempts"), bool)
+            or not isinstance(entry.get("attempts"), int)
+            or entry["attempts"] < 0
+            or not _is_finite_number(entry.get("expires"))
+            or not _is_finite_number(entry.get("attempted_at"))
         ):
-            return {_CORRUPT_WAKE_STATE_SENTINEL}
-        result.add((mid, entry["to"]))
-    return result
+            return None
+        status = entry["status"]
+        if status == "retry" and not _is_finite_number(entry.get("due")):
+            return None
+        if status in ("forwarded", "queue-accepted") and not _is_finite_number(entry.get("finished_at")):
+            return None
+        for opt_num in ("due", "finished_at", "ack_checked_at", "unconfirmed_at"):
+            if opt_num in entry and not _is_finite_number(entry[opt_num]):
+                return None
+        if "rearmed" in entry and not isinstance(entry["rearmed"], bool):
+            return None
+    return data
+
+
+def local_wake_claimed_ids_ro(wake_state_path: Path) -> set[tuple[str, str]]:
+    """Return {(message_id, recipient)} claimed by local WakeQueue; fail closed on corrupt state."""
+    data = read_wake_dispatch_state(wake_state_path)
+    if data is None:
+        return {_CORRUPT_WAKE_STATE_SENTINEL}
+    return {(mid, str(entry["to"])) for mid, entry in data.items()}
 
 
 def is_wake_state_corrupt(claimed: set[tuple[str, str]]) -> bool:

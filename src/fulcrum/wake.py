@@ -22,6 +22,7 @@ from fulcrum.codex_guard import (
     classify_codex_target,
     freeze_codex_conflict_db,
     persisted_codex_routes_ro,
+    read_wake_dispatch_state,
 )
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
@@ -161,31 +162,7 @@ class WakeQueue:
             self.codex_slot.release()
 
     def _read_valid_state(self):
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return {}
-        except OSError:
-            return None
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return None
-        if not isinstance(data, dict):
-            return None
-        for mid, entry in data.items():
-            if (
-                not isinstance(mid, str)
-                or not mid
-                or not isinstance(entry, dict)
-                or not isinstance(entry.get("to"), str)
-                or not entry["to"]
-                or isinstance(entry.get("expires"), bool)
-                or not isinstance(entry.get("expires"), (int, float))
-                or not isinstance(entry.get("status"), str)
-            ):
-                return None
-        return data
+        return read_wake_dispatch_state(self.path)
 
     def state(self):
         data = self._read_valid_state()
@@ -353,7 +330,10 @@ class WakeQueue:
             for mid, entry in live.items():
                 if entry["status"] not in {"forwarded", "queue-accepted"} or "ack_checked_at" in entry:
                     continue
-                if now - entry["finished_at"] < ACK_WARNING_SECONDS:
+                finished_at = entry.get("finished_at")
+                if not isinstance(finished_at, (int, float)) or isinstance(finished_at, bool):
+                    continue
+                if now - finished_at < ACK_WARNING_SECONDS:
                     continue
                 if not self.bus.acknowledgment(entry["sender"], entry["to"], mid):
                     entry["unconfirmed_at"] = now

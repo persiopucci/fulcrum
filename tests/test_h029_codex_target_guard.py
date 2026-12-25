@@ -11,10 +11,13 @@ import pytest
 from fulcrum.broker import Router
 from fulcrum.broker_events import (
     event_handled_message_ids_ro,
+    is_wake_state_corrupt,
+    local_wake_claimed_ids_ro,
     recover_signed_inbox,
     route_for_runtime_address,
 )
 from fulcrum.bus import Bus
+from fulcrum.codex_guard import read_wake_dispatch_state
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import (
     AdapterResult,
@@ -452,6 +455,8 @@ def test_provable_local_codex_dispatch_preserved_and_no_duplicate_on_rollback(tm
         )
         assert out["notification"] == "queue-accepted"
         assert local_calls == [mid]
+        assert read_wake_dispatch_state(router.wakes.path) is not None
+        assert not is_wake_state_corrupt(local_wake_claimed_ids_ro(router.wakes.path))
         router.wakes.recover()
         assert local_calls == [mid]
 
@@ -625,8 +630,26 @@ def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(
         router.events.close()
 
 
-@pytest.mark.parametrize("corrupt_body", ["{bad", "[]", '{"m": null}'])
-def test_defect2_corrupt_wake_state_fails_closed_without_crash(tmp_path: Path, corrupt_body: str) -> None:
+@pytest.mark.parametrize("mode", ["observe", "active"])
+@pytest.mark.parametrize(
+    "corrupt_bytes",
+    [
+        b"{bad",
+        b"[]",
+        b'{"m": null}',
+        b'{"m": {"to": "codex:test"}}',
+        b'{"m": {"to": "codex:test", "expires": 4102444800, "status": "forwarded"}}',
+        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "forwarded"}}',
+        b'{"m": "\xc3',
+        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": 4102444800, "status": "retry"}}',
+        b'{"m": {"to": "codex:test", "sender": "agy:s", "correlation": "c", "attempts": 1, "attempted_at": 1.0, "expires": NaN, "status": "forwarded", "finished_at": 1.0}}',
+    ],
+)
+def test_defect2_corrupt_wake_state_fails_closed_without_crash(
+    tmp_path: Path,
+    mode: str,
+    corrupt_bytes: bytes,
+) -> None:
     bus = _setup_bus(tmp_path)
     local_calls: list[tuple[str, str]] = []
     remote_calls: list[tuple[str, str]] = []
@@ -638,7 +661,7 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(tmp_path: Path, c
         return "queue-accepted"
 
     wake_state = bus.root / "wake-dispatch.json"
-    wake_state.write_text(corrupt_body, encoding="utf-8")
+    wake_state.write_bytes(corrupt_bytes)
 
     router = Router(bus, codex_classifier=_fixture_classifier)
     router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
@@ -647,15 +670,24 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(tmp_path: Path, c
         disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
     )
     try:
-        disp.set_route_mode("codex_local", "active")
-        disp.set_route_mode("codex_remote", "active")
+        disp.set_route_mode("codex_local", mode)
+        disp.set_route_mode("codex_remote", mode)
         out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "corrupt", "correlation": "c-d2c", "wake": True})
         mid = out["delivered"][LOCAL]
         assert out["notification"] == "inbox"
         assert out["wake_status"] == "codex_target_ambiguous"
+        sent2 = bus.send(SENDER, LOCAL, "recover-corrupt", "c-d2c-rec", ttl=3600, hop=1, broker_wake=True)
+        mid2 = sent2["delivered"][LOCAL]
         router.wakes.recover()
+        recover_signed_inbox(bus, disp)
         disp.run_once(worker_id="w1")
-        assert wake_state.read_text(encoding="utf-8") == corrupt_body
+        assert wake_state.read_bytes() == corrupt_bytes
+        assert bus.read(LOCAL, message_id=mid)
+        assert bus.read(LOCAL, message_id=mid2)
+        rec = disp.get_record(mid, LOCAL)
+        rec2 = disp.get_record(mid2, LOCAL)
+        assert rec is not None and rec["outcome_reason"] == "codex_target_ambiguous"
+        assert rec2 is not None and rec2["outcome_reason"] == "codex_target_ambiguous"
         state = new_state()
         state["initialized"] = True
         cfg = dict(DEFAULTS, agent_grace_seconds=0, agent_cooldown_seconds=0)
