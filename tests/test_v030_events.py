@@ -375,6 +375,8 @@ def test_cli_events_readonly_without_creating_db_and_routes(tmp_path: Path, monk
     assert cli_main(["events", "dispatch-metrics", "--db", str(missing_db)]) == 0
     metrics = json.loads(capsys.readouterr().out)
     assert metrics["empty_queue_ai_calls"] == 0
+    assert metrics["expired_in_observe"] == 0
+    assert metrics["expired_in_legacy"] == 0
     assert not missing_db.exists()
 
     assert cli_main(["events", "routes", "--db", str(missing_db)]) == 0
@@ -389,3 +391,91 @@ def test_cli_events_readonly_without_creating_db_and_routes(tmp_path: Path, monk
     assert CodexRemoteAdapter().dispatch(item).outcome == "unavailable"
     assert MewieAdapter(socket_path=tmp_path / "missing.sock").dispatch(item).outcome == "pre_send_failed"
     assert build_capabilities_matrix({r: "legacy" for r in VALID_ROUTES})[0]["status"] == "limited"
+
+
+def test_dispatch_metrics_expired_non_active_counts(tmp_path: Path, monkeypatch, capsys) -> None:
+    from fulcrum import events_store
+
+    db = tmp_path / "metrics.sqlite3"
+    monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
+    monkeypatch.setenv("FULCRUM_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("FULCRUM_CONFIG_DIR", str(tmp_path / "config"))
+    _ = StorageLayout.resolve()
+
+    disp = EventDispatcher(db)
+    try:
+        # Empty schema-initialized DB returns zeroes for all counters.
+        empty_snap = disp.metrics_snapshot(now=100.0)
+        assert empty_snap["backlog_count"] == 0
+        assert empty_snap["expired_in_observe"] == 0
+        assert empty_snap["expired_in_legacy"] == 0
+
+        disp.set_route_mode("codex_local", "observe", now=100.0)
+        disp.set_route_mode("grok", "active", now=100.0)
+        # Observe route: 1 live queued, 1 expired queued, 1 expired persisted (signal=False),
+        # plus 1 expired queued with retryable/uncertain reasons.
+        disp.persist_intent(_target(1, recipient="codex:s1", route="codex_local", corr="obs-live", created=100.0, expires=900.0), now=100.0)
+        disp.persist_intent(_target(2, recipient="codex:s2", route="codex_local", corr="obs-exp-1", created=100.0, expires=400.0), now=100.0)
+        disp.persist_intent(_target(3, recipient="codex:s3", route="codex_local", corr="obs-exp-2", created=100.0, expires=500.0), signal=False, now=100.0)
+        # Included retryable/ambiguous reasons and excluded reasons.
+        disp.persist_intent(_target(8, recipient="codex:s4", route="codex_local", corr="obs-ps", created=100.0, expires=350.0), now=100.0)
+        disp.persist_intent(_target(9, recipient="codex:s5", route="codex_local", corr="obs-ref", created=100.0, expires=350.0), now=100.0)
+        assert disp.conn is not None
+        disp.conn.execute("UPDATE dispatches SET outcome_reason='pre_send_failed' WHERE correlation_id='obs-ps'")
+        disp.conn.execute("UPDATE dispatches SET outcome_reason='refused' WHERE correlation_id='obs-ref'")
+        disp.conn.commit()
+        # Suppressed self and broadcast rows must never inflate expired counts.
+        disp.persist_intent(
+            _target(4, sender="codex:s1", recipient="codex:s1", route="codex_local", corr="obs-self", created=100.0, expires=300.0),
+            now=100.0,
+        )
+        disp.persist_intent(
+            _target(10, recipient="broadcast", route="codex_local", corr="obs-bc", created=100.0, expires=300.0),
+            now=100.0,
+        )
+        # Legacy route: 1 expired queued ('uncertain'), 1 live queued.
+        disp.persist_intent(_target(5, recipient="agy:cli-1", route="agy_cli", corr="leg-exp", created=100.0, expires=350.0), now=100.0)
+        disp.conn.execute("UPDATE dispatches SET outcome_reason='uncertain' WHERE correlation_id='leg-exp'")
+        disp.conn.commit()
+        disp.persist_intent(_target(6, recipient="agy:cli-2", route="agy_cli", corr="leg-live", created=100.0, expires=950.0), now=100.0)
+        # Active route: 1 expired queued must not count under observe or legacy.
+        disp.persist_intent(_target(7, recipient="grok:main", route="grok", corr="act-exp", created=100.0, expires=350.0), now=100.0)
+
+        snap = disp.metrics_snapshot(now=500.0)
+        assert snap["backlog_count"] == 2
+        assert snap["expired_in_observe"] == 3
+        assert snap["expired_in_legacy"] == 1
+
+        # Unknown route absent from route_modes falls back to expired_in_legacy.
+        fallback_snap = events_store.query_metrics_snapshot(disp.conn, {"grok": "active"}, 0, now=500.0)
+        assert fallback_snap["expired_in_observe"] == 0
+        assert fallback_snap["expired_in_legacy"] == 4
+
+        # Verify CLI read-only metrics path emits the same keys deterministically with mocked clock.
+        monkeypatch.setattr(events_store.time, "time", lambda: 500.0)
+        assert cli_main(["events", "dispatch-metrics", "--db", str(db)]) == 0
+        cli_snap = json.loads(capsys.readouterr().out)
+        assert {
+            "total",
+            "by_state",
+            "by_reason",
+            "backlog_count",
+            "expired_in_observe",
+            "expired_in_legacy",
+            "max_queue_age_s",
+            "empty_queue_ai_calls",
+            "routes",
+            "stage_latency_ms",
+        } <= set(cli_snap.keys())
+        assert cli_snap["expired_in_observe"] == 3
+        assert cli_snap["expired_in_legacy"] == 1
+        assert cli_snap["backlog_count"] == 2
+
+        # Promoting observe route marks pre-cutover rows legacy_owned and zeroes expired_in_observe.
+        disp.set_route_mode("codex_local", "active", now=600.0)
+        after = disp.metrics_snapshot(now=600.0)
+        assert after["expired_in_observe"] == 0
+        assert after["expired_in_legacy"] == 1
+        assert after["by_reason"]["legacy_owned"] == 4
+    finally:
+        disp.close()

@@ -1,3 +1,7 @@
+# Fulcrum 0.4.2
+
+- Expose `expired_in_observe` and `expired_in_legacy` TTL-expired pending queue counters in `EventDispatcher.metrics_snapshot()` and `fulcrum events dispatch-metrics` (`src/fulcrum/events_store.py`, `tests/test_v030_events.py`) to distinguish live `backlog_count` from expired non-active rows.
+
 # Fulcrum 0.4.1
 
 - Add bounded idle recovery skip caches in `WakeQueue.recover()` (`src/fulcrum/wake.py`, `src/fulcrum/bus.py`) and `recover_signed_inbox()` (`src/fulcrum/broker_events.py`, `src/fulcrum/events_worker.py`) to avoid repeated inbox reads and Ed25519 verification when nothing has changed.
