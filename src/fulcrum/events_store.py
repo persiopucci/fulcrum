@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -168,39 +169,47 @@ def query_metrics_snapshot(
     empty_queue_ai_calls: int,
     *,
     now: float | None = None,
+    unconfirmed_after_s: float = 120.0,
 ) -> dict[str, Any]:
     """Compute SQL-side telemetry without exposing message bodies, secrets, or tokens."""
     ts = time.time() if now is None else float(now)
-    by_state = {
-        r["state"]: int(r["cnt"])
-        for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state")
-    }
+    after_s = float(unconfirmed_after_s)
+    if not math.isfinite(ts) or not math.isfinite(after_s) or after_s < 0.0:
+        raise ValueError("now and unconfirmed_after_s must be finite with unconfirmed_after_s >= 0")
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN")
+    try:
+        return _query_metrics_snapshot_in_tx(conn, route_modes, empty_queue_ai_calls, ts, after_s)
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.execute("COMMIT")
+
+
+def _query_metrics_snapshot_in_tx(
+    conn: sqlite3.Connection,
+    route_modes: dict[str, str],
+    empty_queue_ai_calls: int,
+    ts: float,
+    after_s: float,
+) -> dict[str, Any]:
+    by_state = {r["state"]: int(r["cnt"]) for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state")}
     by_reason = {
         r["outcome_reason"]: int(r["cnt"])
-        for r in conn.execute(
-            "SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason"
-        )
+        for r in conn.execute("SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason")
     }
-    backlog_count = 0
-    oldest: float | None = None
-    expired_in_observe = 0
-    expired_in_legacy = 0
+    backlog_count, oldest, expired_in_observe, expired_in_legacy = 0, None, 0, 0
     for r in conn.execute(
-        "SELECT route, "
-        "SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
+        "SELECT route, SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
         "MIN(CASE WHEN expires_at_epoch > ? THEN persisted_at ELSE NULL END) AS live_oldest, "
         "SUM(CASE WHEN expires_at_epoch <= ? THEN 1 ELSE 0 END) AS exp_cnt "
-        "FROM dispatches "
-        "WHERE state IN ('persisted', 'queued') "
-        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') "
-        "GROUP BY route",
+        "FROM dispatches WHERE state IN ('persisted', 'queued') "
+        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') GROUP BY route",
         (ts, ts, ts),
     ):
-        live_cnt = int(r["live_cnt"] or 0)
-        backlog_count += live_cnt
-        row_oldest = r["live_oldest"]
-        if row_oldest is not None:
-            row_oldest_f = float(row_oldest)
+        backlog_count += int(r["live_cnt"] or 0)
+        if r["live_oldest"] is not None:
+            row_oldest_f = float(r["live_oldest"])
             oldest = row_oldest_f if oldest is None else min(oldest, row_oldest_f)
         rmode = route_modes.get(str(r["route"]), "legacy")
         exp_cnt = int(r["exp_cnt"] or 0)
@@ -208,13 +217,14 @@ def query_metrics_snapshot(
             expired_in_observe += exp_cnt
         elif rmode == "legacy":
             expired_in_legacy += exp_cnt
+    unconfirmed_row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM dispatches WHERE state = 'adapter_accepted' "
+        "AND expires_at_epoch > ? AND (? - COALESCE(accepted_at, created_at_epoch)) > ?",
+        (ts, ts, after_s),
+    ).fetchone()
+    unconfirmed_accepted_count = int(unconfirmed_row["cnt"] or 0) if unconfirmed_row is not None else 0
     max_queue_age_s = round(max(0.0, ts - oldest), 3) if oldest is not None else 0.0
-
-    p_to_a: list[float] = []
-    batch_vals: list[float] = []
-    net_vals: list[float] = []
-    start_vals: list[float] = []
-    ack_vals: list[float] = []
+    p_to_a, batch_vals, net_vals, start_vals, ack_vals = [], [], [], [], []
     for r in conn.execute(
         "SELECT persisted_at, attempt_started_at, batch_ms, network_ms, native_started_at, acked_at "
         "FROM dispatches WHERE attempt_started_at IS NOT NULL OR native_started_at IS NOT NULL OR acked_at IS NOT NULL"
@@ -229,10 +239,8 @@ def query_metrics_snapshot(
             start_vals.append(max(0.0, (float(r["native_started_at"]) - float(r["persisted_at"])) * 1000.0))
         if r["acked_at"] is not None:
             ack_vals.append(max(0.0, (float(r["acked_at"]) - float(r["persisted_at"])) * 1000.0))
-
     for lst in (p_to_a, batch_vals, net_vals, start_vals, ack_vals):
         lst.sort()
-
     return {
         "total": sum(by_state.values()),
         "by_state": by_state,
@@ -240,6 +248,7 @@ def query_metrics_snapshot(
         "backlog_count": backlog_count,
         "expired_in_observe": expired_in_observe,
         "expired_in_legacy": expired_in_legacy,
+        "unconfirmed_accepted_count": unconfirmed_accepted_count,
         "max_queue_age_s": max_queue_age_s,
         "empty_queue_ai_calls": empty_queue_ai_calls,
         "routes": route_modes,
@@ -550,6 +559,7 @@ def cli_events(
                 "backlog_count": 0,
                 "expired_in_observe": 0,
                 "expired_in_legacy": 0,
+                "unconfirmed_accepted_count": 0,
                 "max_queue_age_s": 0.0,
                 "empty_queue_ai_calls": 0,
                 "routes": default_modes,

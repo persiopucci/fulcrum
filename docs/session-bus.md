@@ -108,7 +108,7 @@ After a successful bind the client verifies the original conversation with the b
 
 ## Event-driven route dispatch (v0.3.0)
 
-Every route defaults to `legacy` until explicitly promoted. The broker records deliveries, acknowledgments, and linked replies into `<state>/bus-v1/dispatch.sqlite3` (WAL, mode `0600`) and wakes `fulcrum-events` over an `AF_UNIX` datagram socket (`events-wake.sock`), keeping network webhook delivery isolated from `fulcrum-bus.service`'s `RestrictAddressFamilies=AF_UNIX` sandbox. Use `fulcrum events routes` to inspect per-route modes, `fulcrum events dispatch-metrics` for read-only stage latencies, live `backlog_count`, and TTL-expired non-active queue counts (`expired_in_observe`, `expired_in_legacy`), `fulcrum events set-mode ROUTE observe|active` for staged cutover, and `fulcrum events revert ROUTE` to restore `legacy` ownership cleanly.
+Every route defaults to `legacy` until explicitly promoted. The broker records deliveries, acknowledgments, and linked replies into `<state>/bus-v1/dispatch.sqlite3` (WAL, mode `0600`) and wakes `fulcrum-events` over an `AF_UNIX` datagram socket (`events-wake.sock`), keeping network webhook delivery isolated from `fulcrum-bus.service`'s `RestrictAddressFamilies=AF_UNIX` sandbox. Use `fulcrum events routes` to inspect per-route modes, `fulcrum events dispatch-metrics` for read-only stage latencies, live `backlog_count`, and TTL-expired non-active queue counts (`expired_in_observe`, `expired_in_legacy`), and `unconfirmed_accepted_count` (unexpired `adapter_accepted` older than 120s), `fulcrum events set-mode ROUTE observe|active` for staged cutover, and `fulcrum events revert ROUTE` to restore `legacy` ownership cleanly.
 
 ## Optional local triage (v0.4.0)
 
