@@ -12,11 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from fulcrum.codex_ownership import VerifiedCodexRow
 from fulcrum.core.identity import parse_address
 from fulcrum.events_store import Tx, open_private_sqlite
 
 CodexTargetKind = Literal["local", "durable", "unknown", "ambiguous"]
 _VALID_CODEX_KINDS: frozenset[str] = frozenset({"local", "durable", "unknown", "ambiguous"})
+DURABLE_REMOTE_LOCAL_GUARD = "durable_remote_only"
 CODEX_GUARD_REASONS: dict[str, str] = {
     "durable": "durable_no_submitter",
     "unknown": "codex_target_unknown",
@@ -247,13 +249,13 @@ def resolve_codex_decision(
     codex_classifier: Callable[[str], str] | None,
     modes: dict[str, str],
     corrupt_wake_state: bool = False,
+    has_remote_submitter: bool = False,
 ) -> tuple[DeliveryDecision, str | None, bool]:
     """Resolve (decision, persist_guard, should_freeze_existing) for a Codex wake envelope."""
     if corrupt_wake_state:
         route = persisted[0] if persisted is not None else "codex_remote"
         dec = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"), "ambiguous", "codex_target_ambiguous")
         return dec, "codex_target_ambiguous", persisted is not None
-    frozen_outcomes = ("codex_target_unknown", "codex_target_ambiguous")
     if codex_classifier is not None:
         kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
         c_route = "codex_local" if kind == "local" else "codex_remote"
@@ -261,24 +263,47 @@ def resolve_codex_decision(
             route = persisted[0] if persisted is not None else "codex_remote"
             dec = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"), "ambiguous", "codex_target_ambiguous")
             return dec, "codex_target_ambiguous", persisted is not None
-        if persisted is not None and persisted[2] in frozen_outcomes:
+        if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
             f_reason = persisted[2]
-            f_kind: CodexTargetKind = "unknown" if f_reason == "codex_target_unknown" else "ambiguous"
+            f_kind: CodexTargetKind = (
+                "unknown"
+                if f_reason == "codex_target_unknown"
+                else ("durable" if f_reason == "durable_no_submitter" else "ambiguous")
+            )
             dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), f_kind, f_reason)
             return dec, f_reason, False
-        persist_guard = CODEX_GUARD_REASONS[kind] if kind in ("unknown", "ambiguous") else None
-        wake_guard = CODEX_GUARD_REASONS[kind] if kind != "local" else None
-        return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, wake_guard), persist_guard, False
+        if kind in ("unknown", "ambiguous"):
+            reason = CODEX_GUARD_REASONS[kind]
+            return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, reason), reason, False
+        if kind == "durable":
+            if not has_remote_submitter:
+                reason = "durable_no_submitter"
+                return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, reason), reason, False
+            return (
+                DeliveryDecision(
+                    message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, DURABLE_REMOTE_LOCAL_GUARD
+                ),
+                None,
+                False,
+            )
+        return DeliveryDecision(message_id, recipient, c_route, modes.get(c_route, "legacy"), kind, None), None, False
     if claimed_local and persisted is not None and persisted[0] != "codex_local":
         dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "ambiguous", "codex_target_ambiguous")
         return dec, "codex_target_ambiguous", True
-    if persisted is not None and persisted[2] in frozen_outcomes:
+    if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
         f_reason = persisted[2]
-        f_kind = "unknown" if f_reason == "codex_target_unknown" else "ambiguous"
+        f_kind = (
+            "unknown"
+            if f_reason == "codex_target_unknown"
+            else ("durable" if f_reason == "durable_no_submitter" else "ambiguous")
+        )
         dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), f_kind, f_reason)
         return dec, f_reason, False
     if persisted is not None and persisted[0] != "codex_local":
-        dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "durable", "durable_no_submitter")
+        if not has_remote_submitter:
+            dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "durable", "durable_no_submitter")
+            return dec, "durable_no_submitter", False
+        dec = DeliveryDecision(message_id, recipient, persisted[0], modes.get(persisted[0], "legacy"), "durable", DURABLE_REMOTE_LOCAL_GUARD)
         return dec, None, False
     return DeliveryDecision(message_id, recipient, "codex_local", modes.get("codex_local", "legacy"), "local", None), None, False
 
@@ -287,33 +312,41 @@ def verify_queued_codex_routes(
     conn: sqlite3.Connection,
     lock: threading.RLock,
     codex_classifier: Callable[[str], str] | None,
-) -> int:
-    """Freeze queued Codex rows that conflict with the classifier or local wake-dispatch state."""
+    *,
+    has_remote_submitter: bool = False,
+) -> dict[int, VerifiedCodexRow]:
+    """Validate queued Codex rows without holding SQLite locks during classification.
+
+    Returns {row_id: VerifiedCodexRow} for rows cleared for reservation in this round.
+    """
     with lock:
         rows = conn.execute(
             """
-            SELECT id, message_id, recipient, route
+            SELECT id, message_id, recipient, route, ownership_version
             FROM dispatches
             WHERE state = 'queued'
               AND route IN ('codex_local', 'codex_remote')
               AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')
+              AND lease_owner = ''
             """
         ).fetchall()
         if not rows:
-            return 0
+            return {}
         db_rows = conn.execute("PRAGMA database_list").fetchall()
     main_db = next((str(r[2]) for r in db_rows if str(r[1]) == "main" and r[2]), "")
     claimed = local_wake_claimed_ids_ro(Path(main_db).parent / "wake-dispatch.json") if main_db else set()
     corrupt_wake = is_wake_state_corrupt(claimed)
-    if codex_classifier is None and not corrupt_wake and not claimed:
-        return 0
     kind_by_recipient: dict[str, CodexTargetKind] = {}
     conflict_ids: list[int] = []
+    legacy_claimed_ids: list[int] = []
+    no_submitter_ids: list[int] = []
+    verified: dict[int, VerifiedCodexRow] = {}
     for row in rows:
         row_id = int(row["id"])
         mid = str(row["message_id"])
         recipient = str(row["recipient"])
         route = str(row["route"])
+        version = int(row["ownership_version"])
         if corrupt_wake or (route == "codex_remote" and (mid, recipient) in claimed):
             conflict_ids.append(row_id)
             continue
@@ -329,16 +362,41 @@ def verify_queued_codex_routes(
             )
             if expected_route is None or expected_route != route or (kind != "local" and (mid, recipient) in claimed):
                 conflict_ids.append(row_id)
-    if not conflict_ids:
-        return 0
-    frozen = 0
-    with Tx(conn, lock):
-        for row_id in conflict_ids:
-            cur = conn.execute(
-                "UPDATE dispatches "
-                "SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', next_retry_at = NULL "
-                "WHERE id = ? AND state = 'queued'",
-                (row_id,),
-            )
-            frozen += cur.rowcount
-    return frozen
+                continue
+        if route == "codex_local" and (mid, recipient) in claimed:
+            legacy_claimed_ids.append(row_id)
+            continue
+        if route == "codex_remote" and not has_remote_submitter:
+            no_submitter_ids.append(row_id)
+            continue
+        verified[row_id] = VerifiedCodexRow(
+            row_id=row_id,
+            message_id=mid,
+            recipient=recipient,
+            route=route,
+            ownership_version=version,
+        )
+    if conflict_ids or legacy_claimed_ids or no_submitter_ids:
+        with Tx(conn, lock):
+            for row_id in conflict_ids:
+                conn.execute(
+                    "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
+                    "next_retry_at = NULL, ownership_version = ownership_version + 1 "
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
+                    (row_id,),
+                )
+            for row_id in legacy_claimed_ids:
+                conn.execute(
+                    "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+                    "ownership_version = ownership_version + 1 "
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
+                    (row_id,),
+                )
+            for row_id in no_submitter_ids:
+                conn.execute(
+                    "UPDATE dispatches SET state = 'persisted', outcome_reason = 'durable_no_submitter', "
+                    "next_retry_at = NULL, ownership_version = ownership_version + 1 "
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
+                    (row_id,),
+                )
+    return verified

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from fulcrum.codex_host import build_codex_classifier
 from fulcrum.codex_queue import queue_notice
 from fulcrum.notify_plan import (
     DEFAULTS,
@@ -195,6 +196,16 @@ class Effects:
         return result["status"] == "queue-accepted"
 
 
+def _layout_for_paths(paths: dict[str, Path], cfg: dict[str, Any]) -> StorageLayout:
+    peers_cfg = str(cfg.get("peers_file") or "").strip()
+    if peers_cfg:
+        peers_parent = Path(peers_cfg).expanduser().parent
+        state_dir = peers_parent.parent if peers_parent.name == "bus-v1" else paths["inbox"].parent
+    else:
+        state_dir = paths["inbox"].parent
+    return StorageLayout.resolve(config_dir=paths["config"].parent, state_dir=state_dir)
+
+
 # ---------------------------------------------------------------- cycle
 
 
@@ -221,10 +232,12 @@ def run_cycle(
         state_file = state_dir / "state.json"
         state = load_state(state_file)
         unread, finished, seen = scan(paths["inbox"], state, cfg, now)
-        decision = plan(unread, state, cfg, now, inbox=paths["inbox"])
+        classifier = build_codex_classifier(_layout_for_paths(paths, cfg))
+        decision = plan(unread, state, cfg, now, inbox=paths["inbox"], codex_classifier=classifier)
         by_to = decision["by_to"]
         summary["excluded_by_grok_names"] = decision["excluded_by_grok_names"]
         summary["excluded_by_active_events"] = decision["excluded_by_active_events"]
+        summary["excluded_by_codex_guard"] = decision["excluded_by_codex_guard"]
         if dry_run:
             for address, count in decision["excluded_by_grok_names"].items():
                 out(f"DRY-RUN excluded by grok_names: {address} ({count} pending)")
@@ -316,21 +329,21 @@ def run_cycle(
                 out(f"DRY-RUN wake {addr} ({runtime}, mode={mode}): {text}")
                 continue
             if runtime == "agy" or cfg["codex_wake"] == "log":
-                status = "logged-only"
+                wake_outcome = "logged-only"
             else:
                 reserve(msgs)
                 ok = effects.wake_codex(addr, text)
-                status = "queue-accepted" if ok else "wake-failed"
+                wake_outcome = "queue-accepted" if ok else "wake-failed"
                 if ok:
                     state["last_wake"][addr] = now
-            summary["wakes"][addr] = status
-            out(f"wake {addr}: {status} ({len(msgs)} msg)")
+            summary["wakes"][addr] = wake_outcome
+            out(f"wake {addr}: {wake_outcome} ({len(msgs)} msg)")
             for m in msgs:
-                if status == "wake-failed":
+                if wake_outcome == "wake-failed":
                     failed(m, False)
                     continue
-                _mark(state, m, now, status)
-                if status == "queue-accepted":
+                _mark(state, m, now, wake_outcome)
+                if wake_outcome == "queue-accepted":
                     summary["reminded" if m["reminder"] else "notified"] += 1
             changed = True
 
@@ -406,7 +419,8 @@ def main(argv: list[str] | None = None) -> int:
         state = load_state(paths["state"] / "state.json")
         now = time.time()
         unread, _, _ = scan(paths["inbox"], new_state(), cfg, now)
-        decision = plan(unread, state, cfg, now, inbox=paths["inbox"])
+        classifier = build_codex_classifier(_layout_for_paths(paths, cfg))
+        decision = plan(unread, state, cfg, now, inbox=paths["inbox"], codex_classifier=classifier)
         boxes = sorted(
             f"{r.name}:{b.name}" for r in paths["inbox"].iterdir() if r.is_dir() for b in r.iterdir() if b.is_dir()
         ) if paths["inbox"].is_dir() else []
@@ -418,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                           "webhook_configured": bool(cfg["webhook_url"]), "grok_due": grok_due,
                           "excluded_by_grok_names": decision["excluded_by_grok_names"],
                           "excluded_by_active_events": decision["excluded_by_active_events"],
+                          "excluded_by_codex_guard": decision["excluded_by_codex_guard"],
                           "failures": state["failures"], "tracked": len(state["notified"]), "done": len(state["done"])}, indent=1))
         return 0
     summary = run_cycle(paths, cfg, Effects(cfg), dry_run=args.dry_run)

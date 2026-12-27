@@ -24,6 +24,13 @@ from fulcrum.codex_guard import (
     persisted_codex_routes_ro,
     read_wake_dispatch_state,
 )
+from fulcrum.codex_ownership import (
+    LEGACY_LEASE_INFLIGHT,
+    acquire_legacy_wake_reservation,
+    finalize_legacy_wake_reservation,
+    mark_legacy_wake_rearmed,
+    read_legacy_lease_owner_ro,
+)
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
 from fulcrum.storage import StorageLayout, write_private_text
@@ -222,13 +229,41 @@ class WakeQueue:
             if entry and (entry["status"] != "retry" or entry["due"] > now):
                 return entry["status"], False
             attempts = entry["attempts"] + 1 if entry else 1
+            allow_due_retry = bool(entry and entry["status"] == "retry" and entry["due"] <= now)
             receipt = dict(
                 status="uncertain", attempts=attempts, expires=msg["expires_at_epoch"], attempted_at=now,
                 rearmed=entry.get("rearmed", False) if entry else False,
                 to=target, sender=msg["from"]["address"], correlation=msg["correlation_id"],
             )
             state[message_id] = receipt
-            write_private_text(self.path, json.dumps(state))
+            if target.startswith("codex:"):
+                expected_route = "codex_local"
+            else:
+                try:
+                    expected_route = route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+                except ValueError:
+                    expected_route = ""
+            if expected_route:
+                res_status, reserved = acquire_legacy_wake_reservation(
+                    dispatch_db,
+                    message_id=message_id,
+                    recipient=target,
+                    expected_route=expected_route,
+                    sender=msg["from"]["address"],
+                    correlation_id=msg["correlation_id"],
+                    hop=int(msg.get("hop") or 1),
+                    created_at_epoch=float(msg.get("created_at_epoch") or now),
+                    expires_at_epoch=float(msg["expires_at_epoch"]),
+                    attempts=attempts,
+                    now=now,
+                    allow_due_retry=allow_due_retry,
+                    should_freeze_route_conflict=bool(_trusted_local or self.codex_classifier is not None),
+                    on_reserved_write=lambda: write_private_text(self.path, json.dumps(state)),
+                )
+                if not reserved:
+                    return res_status, False
+            else:
+                write_private_text(self.path, json.dumps(state))
             self.active.add(message_id)
 
         try:
@@ -266,6 +301,13 @@ class WakeQueue:
             state = self.state()
             state[message_id] = receipt
             write_private_text(self.path, json.dumps(state))
+            finalize_legacy_wake_reservation(
+                self.bus.root / "dispatch.sqlite3",
+                message_id,
+                receipt["to"],
+                receipt["status"],
+                now=receipt["finished_at"],
+            )
         print(json.dumps(dict(event="broker_wake", message_id=message_id, **receipt)), flush=True)
         return receipt["status"], True
 
@@ -312,8 +354,11 @@ class WakeQueue:
             or self.bus.acknowledgment(target, target, message_id)
         ):
             raise ValueError("The original message is no longer pending")
+        if read_legacy_lease_owner_ro(dispatch_db, message_id, target) == LEGACY_LEASE_INFLIGHT:
+            raise ValueError("No stopped wake eligible for rearming")
         entry.update(status="retry", due=time.time(), attempts=0, rearmed=True)
         write_private_text(self.path, json.dumps(state))
+        mark_legacy_wake_rearmed(dispatch_db, message_id, target)
         print(json.dumps(dict(event="broker_wake_rearmed", message_id=message_id, sender=sender)), flush=True)
         return {"message_id": message_id, "status": "retry"}
 

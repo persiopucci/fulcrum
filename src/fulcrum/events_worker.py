@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fulcrum.broker_events import EVENTS_WAKE_SOCKET, recover_signed_inbox
+from fulcrum.codex_host import build_codex_classifier
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import (
     AdapterResult,
@@ -171,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             safety_reconcile_s=max(0.5, float(args.safety_interval)),
             legacy_inbox_dir=layout.inbox_dir,
             extra_wake_fd=wake_sock.fileno(),
+            codex_classifier=build_codex_classifier(layout),
         )
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)

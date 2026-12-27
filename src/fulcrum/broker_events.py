@@ -225,6 +225,7 @@ class BrokerEventsBridge:
                 codex_classifier=self.codex_classifier,
                 modes=modes,
                 corrupt_wake_state=is_wake_state_corrupt(claimed),
+                has_remote_submitter=self._dispatcher().has_remote_submitter(),
             )
             if should_freeze:
                 self.freeze_conflict(message_id, target)
@@ -300,6 +301,7 @@ class BrokerEventsBridge:
                 codex_classifier=self.codex_classifier,
                 modes=modes,
                 corrupt_wake_state=is_wake_state_corrupt(claimed),
+                has_remote_submitter=disp.has_remote_submitter(),
             )
             route = decision.route
         else:
@@ -418,6 +420,7 @@ def recover_signed_inbox(
     ).hexdigest()
     gemini_root = bus.layout.home / ".gemini"
     effective_clf = codex_classifier if codex_classifier is not None else getattr(disp, "_codex_classifier", None)
+    has_remote = disp.has_remote_submitter()
     claimed_local = local_wake_claimed_ids_ro(bus.root / "wake-dispatch.json")
     corrupt_wake = is_wake_state_corrupt(claimed_local)
     codex_kind_by_addr: dict[str, CodexTargetKind] = {}
@@ -532,6 +535,8 @@ def recover_signed_inbox(
                             guard_reason = "codex_target_ambiguous" if kind != "local" else "legacy_owned"
                         elif kind in ("unknown", "ambiguous"):
                             guard_reason = CODEX_GUARD_REASONS[kind]
+                        elif kind == "durable" and not has_remote:
+                            guard_reason = "durable_no_submitter"
                     else:
                         route = "codex_local"
                         if (mid, addr) in claimed_local:

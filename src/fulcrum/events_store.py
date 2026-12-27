@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
     network_ms REAL,
     lease_owner TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
+    ownership_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE(message_id, recipient, event_type)
 );
 
@@ -429,6 +430,7 @@ def fetch_active_candidate_page(
         JOIN routes r ON r.route = d.route
         WHERE r.mode = 'active'
           AND d.state = 'queued'
+          AND d.lease_owner = ''
           AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
           AND (d.next_retry_at IS NULL OR d.next_retry_at <= ?)
           AND (d.created_at_epoch > ? OR (d.created_at_epoch = ? AND d.id > ?))
@@ -514,6 +516,9 @@ def cli_events(
         conn = open_private_sqlite(target_db)
         try:
             conn.executescript(SCHEMA_SQL)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+            if "ownership_version" not in cols:
+                conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
             init_default_routes(conn, lock)
             ts = time.time()
             with Tx(conn, lock):
@@ -528,9 +533,10 @@ def cli_events(
                     if mode == "active":
                         # Mark pre-cutover queued/persisted rows legacy_owned so activating a route never replays them.
                         cur = conn.execute(
-                            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL "
+                            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+                            "ownership_version = ownership_version + 1 "
                             "WHERE route = ? AND state IN ('persisted', 'queued') "
-                            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND lease_owner = ''",
                             (route,),
                         )
                         reconciled_legacy = cur.rowcount
@@ -539,7 +545,8 @@ def cli_events(
                     conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                     cur = conn.execute(
                         "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
-                        "lease_owner = '', next_retry_at = ? WHERE route = ? AND state = 'attempting'",
+                        "lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 "
+                        "WHERE route = ? AND state = 'attempting'",
                         (ts, route),
                     )
                     out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}

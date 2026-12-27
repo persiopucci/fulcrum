@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from fulcrum.codex_guard import verify_queued_codex_routes
+from fulcrum.codex_ownership import (
+    VerifiedCodexRow,
+    dispatcher_has_remote_submitter,
+    ensure_ownership_schema,
+    is_codex_row_verified_for_reserve,
+)
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, RouteAdapter, route_for_address
 from fulcrum.events_store import (
     ROUTE_MODES,
@@ -80,6 +86,7 @@ class EventDispatcher:
         try:
             self.conn = open_private_sqlite(db_path)
             self.conn.executescript(SCHEMA_SQL)
+            ensure_ownership_schema(self.conn, self._lock)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
             self._codex_classifier = codex_classifier
@@ -155,11 +162,15 @@ class EventDispatcher:
             )
             if mode == "active":
                 self.conn.execute(
-                    "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL "
+                    "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+                    "ownership_version = ownership_version + 1 "
                     "WHERE route = ? AND state IN ('persisted', 'queued') "
-                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND lease_owner = ''",
                     (route,),
                 )
+
+    def has_remote_submitter(self) -> bool:
+        return dispatcher_has_remote_submitter(self)
 
     def route_modes(self) -> dict[str, str]:
         with self._lock:
@@ -177,7 +188,8 @@ class EventDispatcher:
             self.conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
             cur = self.conn.execute(
                 "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
-                "lease_owner = '', next_retry_at = ? WHERE route = ? AND state = 'attempting'",
+                "lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 "
+                "WHERE route = ? AND state = 'attempting'",
                 (ts, route),
             )
             reconciled = cur.rowcount
@@ -204,55 +216,19 @@ class EventDispatcher:
             raise ValueError(f"Unsupported route {target.route!r}")
         if (target.recipient not in ("broadcast", "all") and ":" not in target.recipient) or ":" not in target.sender:
             raise ValueError("Invalid sender or recipient address")
-
         ts = time.time() if now is None else float(now)
-        suppress = (
-            target.recipient == target.sender
-            or target.recipient in ("broadcast", "all")
-            or is_receipt
-            or is_terminal_reply
-        )
-        reason = (
-            "suppressed_silent"
-            if suppress
-            else (
-                "max_hops"
-                if target.hop > self.max_hops
-                else (
-                    "expired"
-                    if target.expires_at_epoch <= ts
-                    else (outcome_reason_override or "")
-                )
-            )
-        )
-
+        suppress = target.recipient == target.sender or target.recipient in ("broadcast", "all") or is_receipt or is_terminal_reply
+        reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else (outcome_reason_override or "")))
         with self._tx():
             assert self.conn is not None
             self.conn.execute(
-                """
-                INSERT OR IGNORE INTO dispatches (
-                    message_id, recipient, route, event_type, sender, correlation_id, hop,
-                    source_type, expect_reply, is_receipt, is_terminal_reply, state,
-                    outcome_reason, persisted_at, created_at_epoch, expires_at_epoch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'persisted', ?, ?, ?, ?)
-                """,
-                (
-                    target.message_id,
-                    target.recipient,
-                    target.route,
-                    event_type,
-                    target.sender,
-                    target.correlation_id,
-                    int(target.hop),
-                    source_type,
-                    1 if expect_reply else 0,
-                    1 if is_receipt else 0,
-                    1 if is_terminal_reply else 0,
-                    reason,
-                    ts,
-                    float(target.created_at_epoch),
-                    float(target.expires_at_epoch),
-                ),
+                "INSERT OR IGNORE INTO dispatches (message_id, recipient, route, event_type, sender, "
+                "correlation_id, hop, source_type, expect_reply, is_receipt, is_terminal_reply, state, "
+                "outcome_reason, persisted_at, created_at_epoch, expires_at_epoch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'persisted', ?, ?, ?, ?)",
+                (target.message_id, target.recipient, target.route, event_type, target.sender, target.correlation_id,
+                 int(target.hop), source_type, int(expect_reply), int(is_receipt), int(is_terminal_reply),
+                 reason, ts, float(target.created_at_epoch), float(target.expires_at_epoch)),
             )
             if signal and reason == "":
                 self.conn.execute(
@@ -338,44 +314,37 @@ class EventDispatcher:
         assert self.conn is not None
         insert_observe_decisions(self.conn, self._lock, rows, ts, self._is_revoked)
 
-    def _reserve_batch(self, worker_id: str, ts: float, max_batch: int = 8) -> list[sqlite3.Row]:
-        """Atomically reserve work for active routes enforcing round-robin fairness and correlation FIFO."""
+    def _reserve_batch(
+        self,
+        worker_id: str,
+        ts: float,
+        max_batch: int = 8,
+        *,
+        verified_codex: dict[int, VerifiedCodexRow] | None = None,
+    ) -> list[sqlite3.Row]:
+        """Reserve work for active routes enforcing fairness, correlation FIFO, and verification binding."""
         reserved: list[sqlite3.Row] = []
         with self._tx():
             assert self.conn is not None
             inflight, blocked_corrs = load_reservation_state(self.conn, ts)
-
             eligible_by_recipient: dict[str, list[sqlite3.Row]] = {}
             earliest_by_corr: dict[str, tuple[float, int]] = {}
-            cursor_ts = -1.0
-            cursor_id = -1
-            scanned = 0
+            cursor_ts, cursor_id, scanned = -1.0, -1, 0
             while scanned < 4096:
                 page = fetch_active_candidate_page(self.conn, ts, cursor_ts, cursor_id, limit=256)
                 if not page:
                     break
                 scanned += len(page)
-                last = page[-1]
-                cursor_ts = float(last["created_at_epoch"])
-                cursor_id = int(last["id"])
+                cursor_ts, cursor_id = float(page[-1]["created_at_epoch"]), int(page[-1]["id"])
                 for row in page:
                     if row["expires_at_epoch"] <= ts:
-                        self.conn.execute(
-                            "UPDATE dispatches SET outcome_reason = 'expired', next_retry_at = NULL WHERE id = ?",
-                            (row["id"],),
-                        )
+                        self.conn.execute("UPDATE dispatches SET outcome_reason = 'expired', next_retry_at = NULL WHERE id = ?", (row["id"],))
                         continue
                     if self._is_revoked(row["sender"]) or self._is_revoked(row["recipient"]):
-                        self.conn.execute(
-                            "UPDATE dispatches SET outcome_reason = 'revoked', next_retry_at = NULL WHERE id = ?",
-                            (row["id"],),
-                        )
+                        self.conn.execute("UPDATE dispatches SET outcome_reason = 'revoked', next_retry_at = NULL WHERE id = ?", (row["id"],))
                         continue
                     if row["attempts"] >= self.max_attempts:
-                        self.conn.execute(
-                            "UPDATE dispatches SET outcome_reason = 'max_attempts', next_retry_at = NULL WHERE id = ?",
-                            (row["id"],),
-                        )
+                        self.conn.execute("UPDATE dispatches SET outcome_reason = 'max_attempts', next_retry_at = NULL WHERE id = ?", (row["id"],))
                         continue
                     corr = str(row["correlation_id"])
                     row_key = (float(row["created_at_epoch"]), int(row["id"]))
@@ -385,11 +354,12 @@ class EventDispatcher:
                     prev_el = earliest_by_corr.get(corr)
                     if prev_el is None or row_key < prev_el:
                         earliest_by_corr[corr] = row_key
+                    if not is_codex_row_verified_for_reserve(row, verified_codex):
+                        continue
                     eligible_by_recipient.setdefault(row["recipient"], []).append(row)
                 ready_recs = sum(1 for rname, lst in eligible_by_recipient.items() if inflight.get(rname, 0) < self.max_inflight_per_recipient and lst)
                 if ready_recs >= max_batch:
                     break
-
             recipients = sorted(eligible_by_recipient)
             if not recipients:
                 return []
@@ -397,7 +367,6 @@ class EventDispatcher:
             ordered = recipients[start_idx:] + recipients[:start_idx]
             self._rr_cursor = (self._rr_cursor + 1) % len(recipients)
             per_rec_idx = {rec: 0 for rec in ordered}
-
             progressed = True
             while len(reserved) < max_batch and progressed:
                 progressed = False
@@ -423,9 +392,12 @@ class EventDispatcher:
                     row = rows_for_rec[idx]
                     res = self.conn.execute(
                         "UPDATE dispatches SET state = 'attempting', outcome_reason = '', "
-                        "attempts = attempts + 1, attempt_started_at = ?, lease_owner = ? "
-                        "WHERE id = ? AND state = 'queued'",
-                        (ts, worker_id, row["id"]),
+                        "attempts = attempts + 1, attempt_started_at = ?, lease_owner = ?, "
+                        "ownership_version = ownership_version + 1 "
+                        "WHERE id = ? AND message_id = ? AND recipient = ? AND route = ? "
+                        "AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
+                        "AND EXISTS (SELECT 1 FROM routes r WHERE r.route = dispatches.route AND r.mode = 'active')",
+                        (ts, worker_id, row["id"], row["message_id"], row["recipient"], row["route"], row["ownership_version"]),
                     )
                     if res.rowcount == 1:
                         inflight[rec] = cur_inflight + 1
@@ -440,25 +412,20 @@ class EventDispatcher:
         self.reconcile_startup(now=ts)
         self._reconcile_uncertain_rows(ts)
         assert self.conn is not None
-        verify_queued_codex_routes(self.conn, self._lock, self._codex_classifier)
-
+        verified_codex = verify_queued_codex_routes(
+            self.conn, self._lock, self._codex_classifier, has_remote_submitter=self.has_remote_submitter()
+        )
         with self._lock:
             assert self.conn is not None
             observe_rows = self.conn.execute(
-                """
-                SELECT d.* FROM dispatches d
-                JOIN routes r ON r.route = d.route
-                WHERE r.mode = 'observe' AND d.state = 'queued'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM observe_decisions o
-                      WHERE o.message_id = d.message_id AND o.recipient = d.recipient AND o.route = d.route
-                  )
-                ORDER BY d.created_at_epoch ASC, d.id ASC LIMIT 256
-                """
+                "SELECT d.* FROM dispatches d JOIN routes r ON r.route = d.route "
+                "WHERE r.mode = 'observe' AND d.state = 'queued' AND NOT EXISTS ("
+                "SELECT 1 FROM observe_decisions o WHERE o.message_id = d.message_id "
+                "AND o.recipient = d.recipient AND o.route = d.route) "
+                "ORDER BY d.created_at_epoch ASC, d.id ASC LIMIT 256"
             ).fetchall()
         self._record_observe_only(observe_rows, ts)
-
-        batch = self._reserve_batch(worker_id, ts, max_batch=max_batch)
+        batch = self._reserve_batch(worker_id, ts, max_batch=max_batch, verified_codex=verified_codex)
         if not batch:
             return 0
 

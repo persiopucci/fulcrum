@@ -53,6 +53,10 @@ class _SpyAdapter:
     def probe_status(self, item: DispatchTarget):
         return self._inner.probe_status(item)
 
+    def has_authorized_submitter(self) -> bool:
+        fn = getattr(self._inner, "has_authorized_submitter", None)
+        return bool(fn()) if callable(fn) else False
+
 
 class _SequenceClassifier:
     """Returns a scripted sequence of classifications (repeating last item when exhausted)."""
@@ -126,7 +130,7 @@ def test_repro_unguarded_nonlocal_codex_hits_local_wake_queue(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("target", "expected_route", "expected_wake_status", "expected_outcome_reason"),
     [
-        (DURABLE, "codex_remote", "durable_no_submitter", "unavailable"),
+        (DURABLE, "codex_remote", "durable_no_submitter", "durable_no_submitter"),
         (UNKNOWN, "codex_remote", "codex_target_unknown", "codex_target_unknown"),
         (AMBIGUOUS, "codex_remote", "codex_target_ambiguous", "codex_target_ambiguous"),
     ],
@@ -171,15 +175,12 @@ def test_nonlocal_codex_guarded_across_delivery_recovery_and_rollback(
         corr = f"corr-{mode}-{target[-2:]}"
         out = router.route(SENDER, {"action": "send", "to": target, "body": "legit msg", "correlation": corr, "wake": True})
         mid = out["delivered"][target]
-        assert out["notification"] in ("inbox", "events-queued")
+        assert out["notification"] == "inbox"
+        assert out["wake_status"] == expected_wake_status
         assert local_calls == []
         assert remote_calls == []
         assert local_entries == []
         assert remote_entries == []
-        if mode != "active":
-            assert out["wake_status"] == expected_wake_status
-        elif target in (UNKNOWN, AMBIGUOUS):
-            assert out["wake_status"] == expected_wake_status
 
         # 3. Restart / recovery passes preserve pending inbox message with zero local dispatch.
         disp.reconcile_startup()
@@ -189,15 +190,13 @@ def test_nonlocal_codex_guarded_across_delivery_recovery_and_rollback(
         assert local_calls == []
         assert remote_calls == []
         assert local_entries == []
-        if target in (UNKNOWN, AMBIGUOUS):
-            assert remote_entries == []
+        assert remote_entries == []
 
         rec = disp.get_record(mid, target)
         assert rec is not None
         assert rec["route"] == expected_route
-        assert rec["state"] in ("persisted", "queued")
-        if mode == "active" or target in (UNKNOWN, AMBIGUOUS):
-            assert rec["outcome_reason"] == expected_outcome_reason
+        assert rec["state"] == "persisted"
+        assert rec["outcome_reason"] == expected_outcome_reason
 
         # 4. Rollback active -> legacy must never replay guarded or handled messages to local queue.
         if mode == "active":
@@ -206,8 +205,7 @@ def test_nonlocal_codex_guarded_across_delivery_recovery_and_rollback(
             router.wakes.recover()
             assert local_calls == []
             assert remote_calls == []
-            if target in (UNKNOWN, AMBIGUOUS):
-                assert mid in event_handled_message_ids_ro(bus.root / "dispatch.sqlite3", [mid])
+            assert mid in event_handled_message_ids_ro(bus.root / "dispatch.sqlite3", [mid])
     finally:
         router.events.close()
 
@@ -247,7 +245,7 @@ def test_coordinator_repro_conflicting_sequence_full_delivery_and_recovery(tmp_p
         mid = out["delivered"][DURABLE]
         assert len(clf.calls) == 1
         assert out["notification"] == "inbox"
-        assert out["wake_status"] == "durable_no_submitter"
+        assert out["wake_status"] == "durable_remote_only"
         assert local_calls == []
         assert remote_calls == []
         assert local_entries == []
@@ -660,7 +658,7 @@ def test_valid_receipt_baseline_accepted(tmp_path: Path) -> None:
     assert not is_wake_state_corrupt(local_wake_claimed_ids_ro(p))
 
 
-@pytest.mark.parametrize("mode", ["observe", "active"])
+@pytest.mark.parametrize("mode", ["legacy", "observe", "active"])
 @pytest.mark.parametrize(
     "corrupt_bytes",
     [
@@ -785,11 +783,13 @@ def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: P
         disp.set_route_mode("codex_local", "active")
         disp.set_route_mode("codex_remote", "legacy")
         # Omit codex_classifier= so recover_signed_inbox inherits disp._codex_classifier.
-        assert recover_signed_inbox(bus, disp) == 2
+        # mid_loc was already persisted atomically as legacy_owned by WakeQueue before dispatch.
+        assert recover_signed_inbox(bus, disp) == 1
         disp.run_once(worker_id="w1")
         rec_loc = disp.get_record(mid_loc, LOCAL)
         rec_dur = disp.get_record(mid_dur, DURABLE)
         assert rec_loc is not None and rec_loc["outcome_reason"] == "legacy_owned"
+        assert rec_loc["lease_owner"] == "legacy:accepted"
         assert rec_dur is not None and rec_dur["route"] == "codex_remote"
         assert local_calls == [(LOCAL, mid_loc)]
         assert remote_calls == []

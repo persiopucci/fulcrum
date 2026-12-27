@@ -23,6 +23,7 @@ except ModuleNotFoundError:
     Ed25519PublicKey = None
 
 from fulcrum.broker_events import BrokerEventsBridge
+from fulcrum.codex_host import build_codex_classifier
 from fulcrum.core.identity import _classify_process, _proc_info_linux
 from fulcrum.core.inbox import _write_envelope
 from fulcrum.storage import ensure_private_dir, write_private_text
@@ -143,7 +144,7 @@ class Router:
                     return result
             if decision is None:
                 result["notification"] = "inbox"
-            elif decision.codex_kind in ("unknown", "ambiguous"):
+            elif decision.codex_kind in ("unknown", "ambiguous") or decision.guard_reason == "durable_no_submitter":
                 result["notification"] = "inbox"
                 result["wake_status"] = decision.guard_reason
             elif decision.mode == "active":
@@ -561,7 +562,8 @@ def main():
             else:
                 sys.exit("Already running")
     with Server(str(socket_path), Handler) as server:
-        server.router = Router(bus)
+        classifier = build_codex_classifier(bus.layout)
+        server.router = Router(bus, codex_classifier=classifier)
         stop = threading.Event()
         worker = threading.Thread(target=server.router.wakes.run, args=(stop,), daemon=True)
         from fulcrum.mewie import SOCKET as MEWIE_SOCKET, start_listener

@@ -223,7 +223,31 @@ def test_batching_single_post_for_all_grok_recipients(tmp_path: Path) -> None:
     assert sorted(m["message_id"] for m in fx.posts[0]["messages"]) == ["a", "b", "c"]
 
 
-def test_codex_wake_batched_per_recipient_with_senders(tmp_path: Path) -> None:
+def _stub_local_codex_source(monkeypatch, addr: str = "codex:00000000-0000-0000-0000-000000000001") -> None:
+    import time
+
+    from fulcrum import codex_host
+
+    def _source(queried: str, _timeout_s: float):
+        if queried != addr:
+            return None
+        return {
+            "schema": codex_host.CODEX_HOST_SCHEMA,
+            "address": queried,
+            "origin": "codex-host-readonly-v1",
+            "read_only": True,
+            "observed_at_epoch": time.time(),
+            "host_kind": "local",
+            "host_id": "caraxes-fixture",
+            "local_proof": True,
+            "durable_proof": False,
+        }
+
+    monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _layout: _source)
+
+
+def test_codex_wake_batched_per_recipient_with_senders(tmp_path: Path, monkeypatch) -> None:
+    _stub_local_codex_source(monkeypatch)
     paths, cfg, fx = _setup(tmp_path)
     _init(paths, cfg, fx)
     cid = "00000000-0000-0000-0000-000000000001"
@@ -237,7 +261,8 @@ def test_codex_wake_batched_per_recipient_with_senders(tmp_path: Path) -> None:
     assert f"fulcrum inbox read --session codex:{cid} --unread --json" in text
 
 
-def test_agent_grace_defers_fresh_codex_messages(tmp_path: Path) -> None:
+def test_agent_grace_defers_fresh_codex_messages(tmp_path: Path, monkeypatch) -> None:
+    _stub_local_codex_source(monkeypatch)
     paths, cfg, fx = _setup(tmp_path)
     _init(paths, cfg, fx)
     _env(paths["inbox"], "codex:00000000-0000-0000-0000-000000000001", "a", age=30)
@@ -300,7 +325,8 @@ def test_webhook_failure_retries_with_backoff(tmp_path: Path) -> None:
     assert s["notified"] == 1 and len(fx.posts) == 2
 
 
-def test_dry_run_has_no_side_effects(tmp_path: Path) -> None:
+def test_dry_run_has_no_side_effects(tmp_path: Path, monkeypatch) -> None:
+    _stub_local_codex_source(monkeypatch)
     paths, cfg, fx = _setup(tmp_path)
     _init(paths, cfg, fx)
     _env(paths["inbox"], "grok:fixture-delta", "m")
@@ -340,7 +366,8 @@ def test_only_enrolled_recipients_are_announced(tmp_path: Path) -> None:
     assert [m["message_id"] for m in fx.posts[1]["messages"]] == ["b"]  # enrolling later announces it
 
 
-def test_cooldown_batches_late_messages_for_busy_agent(tmp_path: Path) -> None:
+def test_cooldown_batches_late_messages_for_busy_agent(tmp_path: Path, monkeypatch) -> None:
+    _stub_local_codex_source(monkeypatch)
     paths, cfg, fx = _setup(tmp_path)
     _init(paths, cfg, fx)
     addr = "codex:00000000-0000-0000-0000-000000000001"
@@ -400,13 +427,14 @@ def test_server_error_does_not_replay_possible_dispatch(tmp_path):
     assert notify.load_state(paths["state"] / "state.json")["failures"]["pending"]["status"] == "uncertain"
 
 
-def test_ambiguous_webhook_and_queue_stop_without_ack(tmp_path):
+def test_ambiguous_webhook_and_queue_stop_without_ack(tmp_path, monkeypatch):
+    _stub_local_codex_source(monkeypatch)
     paths, cfg, fx = _setup(tmp_path)
     _init(paths, cfg, fx)
     fx.status = None
     fx.wake_codex = lambda *a: False
     _env(paths["inbox"], "grok:fixture-alpha", "x")
-    _env(paths["inbox"], "codex:peer", "y", age=900)
+    _env(paths["inbox"], "codex:00000000-0000-0000-0000-000000000001", "y", age=900)
     for t in (0, 120, 86400):
         result = notify.run_cycle(paths, cfg, fx, now=NOW+t)
         assert result["notified"] == 0
@@ -592,3 +620,23 @@ def test_first_cycle_crash_persists_initialized_and_retry_handles_lock(tmp_path:
         notify.main(["--state-dir", str(missing_state), "--retry", "nonexistent"])
     assert (missing_state.stat().st_mode & 0o777) == 0o700
     assert ((missing_state / "lock").stat().st_mode & 0o777) == 0o600
+
+
+def test_notify_fails_closed_for_codex_without_approved_host_source(tmp_path: Path, capsys) -> None:
+    paths, cfg, fx = _setup(tmp_path)
+    _init(paths, cfg, fx)
+    cid = "codex:00000000-0000-0000-0000-000000000001"
+    _env(paths["inbox"], cid, "m-codex", age=900)
+    _env(paths["inbox"], "codex:peer", "m-nonuuid", age=900)
+    _env(paths["inbox"], "grok:fixture-alpha", "m-grok", age=10)
+    paths["config"].write_text(json.dumps(cfg))
+    assert notify.main(["--status", "--config", str(paths["config"]), "--inbox-dir", str(paths["inbox"]),
+                        "--state-dir", str(paths["state"])]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["excluded_by_codex_guard"] == {cid: 1, "codex:peer": 1}
+    assert status["grok_due"] == 1
+    result = notify.run_cycle(paths, cfg, fx, now=NOW, out=lambda _: None)
+    assert result["excluded_by_codex_guard"] == {cid: 1, "codex:peer": 1}
+    assert result["wakes"] == {}
+    assert fx.wakes == []
+    assert [m["message_id"] for m in fx.posts[0]["messages"]] == ["m-grok"]
