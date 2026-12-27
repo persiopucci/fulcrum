@@ -181,30 +181,34 @@ def query_metrics_snapshot(
             "SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason"
         )
     }
-    backlog_row = conn.execute(
-        "SELECT COUNT(*) AS cnt, MIN(persisted_at) AS oldest FROM dispatches "
-        "WHERE state IN ('persisted', 'queued') "
-        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') "
-        "AND expires_at_epoch > ?",
-        (ts,),
-    ).fetchone()
-    backlog_count = int(backlog_row["cnt"])
-    oldest = backlog_row["oldest"]
-    max_queue_age_s = round(max(0.0, ts - float(oldest)), 3) if oldest is not None else 0.0
+    backlog_count = 0
+    oldest: float | None = None
     expired_in_observe = 0
     expired_in_legacy = 0
     for r in conn.execute(
-        "SELECT route, COUNT(*) AS cnt FROM dispatches "
+        "SELECT route, "
+        "SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
+        "MIN(CASE WHEN expires_at_epoch > ? THEN persisted_at ELSE NULL END) AS live_oldest, "
+        "SUM(CASE WHEN expires_at_epoch <= ? THEN 1 ELSE 0 END) AS exp_cnt "
+        "FROM dispatches "
         "WHERE state IN ('persisted', 'queued') "
         "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') "
-        "AND expires_at_epoch <= ? GROUP BY route",
-        (ts,),
+        "GROUP BY route",
+        (ts, ts, ts),
     ):
+        live_cnt = int(r["live_cnt"] or 0)
+        backlog_count += live_cnt
+        row_oldest = r["live_oldest"]
+        if row_oldest is not None:
+            row_oldest_f = float(row_oldest)
+            oldest = row_oldest_f if oldest is None else min(oldest, row_oldest_f)
         rmode = route_modes.get(str(r["route"]), "legacy")
+        exp_cnt = int(r["exp_cnt"] or 0)
         if rmode == "observe":
-            expired_in_observe += int(r["cnt"])
+            expired_in_observe += exp_cnt
         elif rmode == "legacy":
-            expired_in_legacy += int(r["cnt"])
+            expired_in_legacy += exp_cnt
+    max_queue_age_s = round(max(0.0, ts - oldest), 3) if oldest is not None else 0.0
 
     p_to_a: list[float] = []
     batch_vals: list[float] = []
@@ -565,6 +569,7 @@ def cli_events(
     try:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
         modes = dict(default_modes)
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
             modes[r["route"]] = r["mode"]
