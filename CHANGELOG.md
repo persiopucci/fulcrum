@@ -1,3 +1,7 @@
+# Fulcrum 0.4.3
+
+- Expose `unconfirmed_accepted_count` in `query_metrics_snapshot()`, `EventDispatcher.metrics_snapshot()`, and `fulcrum events dispatch-metrics` (`src/fulcrum/events_store.py`, `tests/test_v043_unconfirmed_metrics.py`) to count unexpired `adapter_accepted` rows older than `120s` within a consistent read-only SQLite snapshot.
+
 # Fulcrum 0.4.2
 
 - Expose `expired_in_observe` and `expired_in_legacy` TTL-expired pending queue counters in `EventDispatcher.metrics_snapshot()` and `fulcrum events dispatch-metrics` (`src/fulcrum/events_store.py`, `tests/test_v030_events.py`) to distinguish live `backlog_count` from expired non-active rows.
