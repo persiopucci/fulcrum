@@ -174,11 +174,18 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
 class BrokerEventsBridge:
     """Records broker deliveries, acks, and replies into dispatch.sqlite3 over WAL."""
 
-    def __init__(self, bus: Any, *, codex_classifier: Callable[[str], str] | None = None) -> None:
+    def __init__(
+        self,
+        bus: Any,
+        *,
+        codex_classifier: Callable[[str], str] | None = None,
+        remote_submitter_ready: Callable[[], bool] | bool | None = None,
+    ) -> None:
         self.bus = bus
         self.db_path: Path = bus.root / "dispatch.sqlite3"
         self.gemini_root: Path = bus.layout.home / ".gemini"
         self.codex_classifier = codex_classifier
+        self.remote_submitter_ready = remote_submitter_ready
         self._lock = threading.RLock()
         self._disp: EventDispatcher | None = None
         self._dgram_sock: socket.socket | None = None
@@ -200,6 +207,7 @@ class BrokerEventsBridge:
                     self.db_path,
                     is_revoked=lambda addr: addr in self.bus.revoked_addresses(),
                     codex_classifier=self.codex_classifier,
+                    remote_submitter_ready=self.remote_submitter_ready,
                 )
             return self._disp
 
@@ -498,7 +506,7 @@ def recover_signed_inbox(
                 try:
                     raw = json.loads(raw_text)
                     frame = verify_delivery(raw, addr, mid, peers)
-                except (ValueError, KeyError, TypeError, OverflowError, InvalidSignature):
+                except (ValueError, KeyError, TypeError, OverflowError, RecursionError, InvalidSignature):
                     if skip_cache is not None:
                         _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue

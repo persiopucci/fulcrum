@@ -188,7 +188,7 @@ class WakeQueue:
         route_modes = read_route_modes_ro(dispatch_db)
         if target.startswith("codex:"):
             persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
-            if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
+            if persisted is not None and persisted[2] in ("codex_target_unknown", "codex_target_ambiguous"):
                 return persisted[2], False
             if not _trusted_local and self.codex_classifier is not None:
                 kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
@@ -202,6 +202,8 @@ class WakeQueue:
                 if _trusted_local:
                     freeze_codex_conflict_db(dispatch_db, message_id, target)
                     return "codex_target_ambiguous", False
+                return "durable_no_submitter", False
+            if persisted is not None and persisted[2] == "durable_no_submitter":
                 return "durable_no_submitter", False
             if route_modes.get("codex_local") == "active":
                 return "events-active", False
@@ -325,7 +327,7 @@ class WakeQueue:
         dispatch_db = self.bus.root / "dispatch.sqlite3"
         if target.startswith("codex:"):
             persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
-            if persisted is not None and persisted[2] in FROZEN_CODEX_REASONS:
+            if persisted is not None and persisted[2] in ("codex_target_unknown", "codex_target_ambiguous"):
                 raise ValueError("No stopped wake eligible for rearming")
             if persisted is not None and persisted[0] != "codex_local":
                 freeze_codex_conflict_db(dispatch_db, message_id, target)
@@ -334,9 +336,12 @@ class WakeQueue:
                 if classify_codex_target(target, codex_classifier=self.codex_classifier) != "local":
                     freeze_codex_conflict_db(dispatch_db, message_id, target)
                     raise ValueError("No stopped wake eligible for rearming")
+            if persisted is not None and persisted[2] == "durable_no_submitter":
+                raise ValueError("No stopped wake eligible for rearming")
         if message_id in event_handled_message_ids_ro(dispatch_db, [message_id]):
             raise ValueError("No stopped wake eligible for rearming")
         route_modes = read_route_modes_ro(dispatch_db)
+        r_name = ""
         try:
             r_name = (
                 "codex_local"
@@ -357,8 +362,14 @@ class WakeQueue:
         if read_legacy_lease_owner_ro(dispatch_db, message_id, target) == LEGACY_LEASE_INFLIGHT:
             raise ValueError("No stopped wake eligible for rearming")
         entry.update(status="retry", due=time.time(), attempts=0, rearmed=True)
-        write_private_text(self.path, json.dumps(state))
-        mark_legacy_wake_rearmed(dispatch_db, message_id, target)
+        if not mark_legacy_wake_rearmed(
+            dispatch_db,
+            message_id,
+            target,
+            expected_route=r_name if r_name else None,
+            on_rearmed_write=lambda: write_private_text(self.path, json.dumps(state)),
+        ):
+            raise ValueError("No stopped wake eligible for rearming")
         print(json.dumps(dict(event="broker_wake_rearmed", message_id=message_id, sender=sender)), flush=True)
         return {"message_id": message_id, "status": "retry"}
 

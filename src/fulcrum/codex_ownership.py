@@ -119,6 +119,46 @@ def _legacy_lease_for_status(final_status: str) -> str:
     return LEGACY_LEASE_UNCERTAIN
 
 
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return row is not None
+
+
+def reconcile_legacy_claims_before_reserve(
+    conn: sqlite3.Connection,
+    lock: threading.RLock,
+    claimed_local: set[tuple[str, str]],
+    corrupt_wake: bool,
+) -> None:
+    """Reconcile legacy wake-dispatch.json claims for non-Codex routes before worker reservation."""
+    if not claimed_local and not corrupt_wake:
+        return
+    with lock:
+        rows = conn.execute(
+            "SELECT id, message_id, recipient, route, ownership_version FROM dispatches "
+            "WHERE state = 'queued' AND route IN ('agy_gui', 'agy_cli') "
+            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND lease_owner = ''"
+        ).fetchall()
+    if not rows:
+        return
+    to_mark: list[tuple[int, int]] = []
+    for row in rows:
+        key = (str(row["message_id"]), str(row["recipient"]))
+        if corrupt_wake or key in claimed_local:
+            to_mark.append((int(row["id"]), int(row["ownership_version"])))
+    if not to_mark:
+        return
+    with Tx(conn, lock):
+        for row_id, version in to_mark:
+            conn.execute(
+                "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+                "ownership_version = ownership_version + 1 "
+                "WHERE id = ? AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
+                "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                (row_id, version),
+            )
+
+
 def acquire_legacy_wake_reservation(
     db_path: Path,
     *,
@@ -146,7 +186,8 @@ def acquire_legacy_wake_reservation(
     conn = open_private_sqlite(db_path)
     lock = threading.RLock()
     try:
-        conn.executescript(SCHEMA_SQL)
+        if not _table_exists(conn, "dispatches"):
+            conn.executescript(SCHEMA_SQL)
         ensure_ownership_schema(conn, lock)
         init_default_routes(conn, lock)
         with Tx(conn, lock):
@@ -164,20 +205,23 @@ def acquire_legacy_wake_reservation(
                 row_state = str(row["state"])
                 row_reason = str(row["outcome_reason"])
                 row_lease = str(row["lease_owner"])
+                if row_state in _HANDLED_STATES or row_reason in _HANDLED_REASONS:
+                    return "events-handled", False
+                if row_reason in ("codex_target_unknown", "codex_target_ambiguous"):
+                    return row_reason, False
                 if recipient.startswith("codex:") and row_route != "codex_local":
                     if should_freeze_route_conflict:
                         conn.execute(
                             "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
                             "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                            "WHERE id = ? AND state IN ('persisted', 'queued') AND lease_owner = ''",
+                            "WHERE id = ? AND state IN ('persisted', 'queued') AND lease_owner = '' "
+                            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'durable_no_submitter')",
                             (row_id,),
                         )
                         return "codex_target_ambiguous", False
                     return "durable_no_submitter", False
-                if row_reason in _FROZEN_CODEX_REASONS:
+                if row_reason == "durable_no_submitter":
                     return row_reason, False
-                if row_state in _HANDLED_STATES or row_reason in _HANDLED_REASONS:
-                    return "events-handled", False
                 if row_lease not in ("", LEGACY_LEASE_RETRY):
                     return "events-handled", False
                 if row_lease == LEGACY_LEASE_RETRY and not allow_due_retry:
@@ -261,22 +305,55 @@ def finalize_legacy_wake_reservation(
         conn.close()
 
 
-def mark_legacy_wake_rearmed(db_path: Path, message_id: str, recipient: str) -> None:
-    """Transition a stopped legacy-owned row back to legacy:retry on explicit rearm."""
+def mark_legacy_wake_rearmed(
+    db_path: Path,
+    message_id: str,
+    recipient: str,
+    *,
+    expected_route: str | None = None,
+    on_rearmed_write: Callable[[], None] | None = None,
+) -> bool:
+    """Atomically validate eligibility and transition a stopped legacy row to legacy:retry."""
     if not db_path.exists() or db_path.stat().st_size == 0:
-        return
+        if on_rearmed_write is not None:
+            on_rearmed_write()
+        return True
     conn = open_private_sqlite(db_path)
     lock = threading.RLock()
     try:
         ensure_ownership_schema(conn, lock)
         with Tx(conn, lock):
-            conn.execute(
-                "UPDATE dispatches SET lease_owner = ?, attempts = 0, "
-                "ownership_version = ownership_version + 1 "
-                "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
-                "AND outcome_reason = 'legacy_owned' AND lease_owner != ?",
-                (LEGACY_LEASE_RETRY, message_id, recipient, LEGACY_LEASE_INFLIGHT),
-            )
+            if expected_route:
+                mode_row = conn.execute("SELECT mode FROM routes WHERE route = ?", (expected_route,)).fetchone()
+                if mode_row is not None and str(mode_row["mode"]) == "active":
+                    return False
+            row = conn.execute(
+                "SELECT id, route, state, outcome_reason, lease_owner "
+                "FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",
+                (message_id, recipient),
+            ).fetchone()
+            if row is not None:
+                if recipient.startswith("codex:") and str(row["route"]) != "codex_local":
+                    return False
+                if str(row["state"]) not in ("persisted", "queued"):
+                    return False
+                if str(row["outcome_reason"]) in _FROZEN_CODEX_REASONS or str(row["outcome_reason"]) in _HANDLED_REASONS:
+                    return False
+                if str(row["lease_owner"]) in (LEGACY_LEASE_INFLIGHT, LEGACY_LEASE_ACCEPTED):
+                    return False
+                if str(row["outcome_reason"]) == "legacy_owned":
+                    cur = conn.execute(
+                        "UPDATE dispatches SET lease_owner = ?, attempts = 0, "
+                        "ownership_version = ownership_version + 1 "
+                        "WHERE id = ? AND state IN ('persisted', 'queued') "
+                        "AND outcome_reason = 'legacy_owned' AND lease_owner = ?",
+                        (LEGACY_LEASE_RETRY, int(row["id"]), str(row["lease_owner"])),
+                    )
+                    if cur.rowcount != 1:
+                        return False
+            if on_rearmed_write is not None:
+                on_rearmed_write()
+            return True
     finally:
         conn.close()
 

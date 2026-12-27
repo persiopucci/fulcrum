@@ -589,3 +589,135 @@ def test_mewie_external_send_uses_codex_guard_and_zero_local_calls(tmp_path: Pat
         assert rec["state"] == "persisted" and rec["outcome_reason"] == "durable_no_submitter"
     finally:
         router.events.close()
+
+
+def test_audit_regressions_toctou_freeze_saturation_noncodex_and_dup_keys(tmp_path: Path) -> None:
+    """Covers all audit findings: verify TOCTOU, freeze guard, timeout saturation, non-Codex claim, dup JSON keys, and migration."""
+    import sqlite3
+    import time
+
+    from fulcrum.codex_guard import freeze_codex_conflict_conn, verify_queued_codex_routes
+    from fulcrum.codex_host import CODEX_HOST_SCHEMA, build_codex_classifier
+    from fulcrum.codex_ownership import ensure_ownership_schema
+
+    bus = _setup_bus(tmp_path)
+    agy_rec = "agy:00000000-0000-4000-8000-000000000088"
+    bus.change(agy_rec)
+    now = time.time()
+
+    # 1. verify_queued_codex_routes must NOT overwrite uncertain written while classifier runs.
+    disp = EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _a: "local")
+    try:
+        mid_u = "00000000-0000-4000-8000-000000000701"
+        disp.persist_intent(
+            DispatchTarget(mid_u, LOCAL, "codex_local", "wake", SENDER, "c-au1", 1, now, now + 3600),
+            now=now,
+        )
+
+        def _flipping_clf(_addr: str) -> str:
+            with disp._tx():
+                assert disp.conn is not None
+                disp.conn.execute(
+                    "UPDATE dispatches SET outcome_reason = 'uncertain', lease_owner = '', "
+                    "ownership_version = ownership_version + 1 WHERE message_id = ?",
+                    (mid_u,),
+                )
+            return "durable"
+
+        verify_queued_codex_routes(disp.conn, disp._lock, _flipping_clf)  # type: ignore[arg-type]
+        rec_u = disp.get_record(mid_u, LOCAL)
+        assert rec_u is not None and rec_u["state"] == "queued" and rec_u["outcome_reason"] == "uncertain"
+
+        # 2. freeze_codex_conflict_conn must NOT overwrite uncertain or legacy:accepted.
+        assert freeze_codex_conflict_conn(disp.conn, disp._lock, mid_u, LOCAL) is False  # type: ignore[arg-type]
+        mid_la = "00000000-0000-4000-8000-000000000702"
+        disp.persist_intent(
+            DispatchTarget(mid_la, LOCAL, "codex_local", "wake", SENDER, "c-au2", 1, now, now + 3600),
+            now=now,
+        )
+        with disp._tx():
+            assert disp.conn is not None
+            disp.conn.execute(
+                "UPDATE dispatches SET outcome_reason = 'legacy_owned', lease_owner = 'legacy:accepted' WHERE message_id = ?",
+                (mid_la,),
+            )
+        assert freeze_codex_conflict_conn(disp.conn, disp._lock, mid_la, LOCAL) is False  # type: ignore[arg-type]
+        rec_la = disp.get_record(mid_la, LOCAL)
+        assert rec_la is not None and rec_la["outcome_reason"] == "legacy_owned"
+
+        # 3. Non-Codex (agy_gui) claim in wake-dispatch.json blocks EventDispatcher reservation.
+        import json
+
+        mid_agy = "00000000-0000-4000-8000-000000000703"
+        disp.set_route_mode("agy_gui", "active", now=now)
+        disp.persist_intent(
+            DispatchTarget(mid_agy, agy_rec, "agy_gui", "wake", SENDER, "c-au3", 1, now, now + 3600),
+            now=now,
+        )
+        (bus.root / "wake-dispatch.json").write_text(
+            json.dumps(
+                {
+                    mid_agy: {
+                        "to": agy_rec,
+                        "sender": SENDER,
+                        "correlation": "c-au3",
+                        "attempts": 1,
+                        "attempted_at": now,
+                        "expires": now + 3600,
+                        "status": "uncertain",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        agy_calls: list[str] = []
+
+        class _AgySpy:
+            route_name = "agy_gui"
+
+            def dispatch(self, item: DispatchTarget, batch: Any = None) -> AdapterResult:
+                agy_calls.append(item.message_id)
+                return AdapterResult("accepted", "ok")
+
+            def probe_status(self, item: DispatchTarget):
+                return None
+
+        disp._adapters["agy_gui"] = _AgySpy()
+        assert disp.run_once(worker_id="w-agy", now=now) == 0
+        assert agy_calls == []
+        rec_agy = disp.get_record(mid_agy, agy_rec)
+        assert rec_agy is not None and rec_agy["outcome_reason"] == "legacy_owned"
+    finally:
+        disp.close()
+
+    # 4. Concurrent build_codex_classifier timeouts never raise RuntimeError and fail closed as ambiguous.
+    def _hang(_a: str, _t: float) -> Any:
+        time.sleep(0.15)
+        return None
+
+    clf_hang = build_codex_classifier(bus.layout, source=_hang, timeout_s=0.02, now_fn=lambda: now)
+    results: list[str] = []
+    threads = [threading.Thread(target=lambda: results.append(clf_hang(LOCAL))) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=3.0)
+    assert len(results) == 8 and all(r == "ambiguous" for r in results)
+
+    # 5. Duplicate JSON keys fail closed as ambiguous.
+    dup_json = (
+        f'{{"schema":"{CODEX_HOST_SCHEMA}","address":"{LOCAL}","origin":"codex-host-readonly-v1",'
+        f'"read_only":true,"observed_at_epoch":{now},"host_kind":"local","host_id":"h1",'
+        '"local_proof":true,"local_proof":false,"durable_proof":false}'
+    )
+    assert build_codex_classifier(bus.layout, source=lambda _a, _t: dup_json, now_fn=lambda: now)(LOCAL) == "ambiguous"
+
+    # 6. Pre-existing DB without ownership_version migrates cleanly under atomic ensure_ownership_schema.
+    legacy_db = tmp_path / "legacy-schema.sqlite3"
+    conn = sqlite3.connect(str(legacy_db), isolation_level=None)
+    conn.execute("CREATE TABLE dispatches (id INTEGER PRIMARY KEY, message_id TEXT)")
+    ensure_ownership_schema(conn, threading.RLock())
+    ensure_ownership_schema(conn, threading.RLock())
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+    conn.close()
+    assert "ownership_version" in cols

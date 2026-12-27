@@ -137,10 +137,17 @@ def _is_valid_sender(sender: object) -> bool:
     return True
 
 
+_MAX_WAKE_STATE_BYTES = 16 * 1024 * 1024
+
+
 def read_wake_dispatch_state(wake_state_path: Path) -> dict[str, dict[str, object]] | None:
     """Read and strictly validate wake-dispatch.json; return None on any read, UTF-8, JSON, or schema error."""
     try:
-        raw = wake_state_path.read_text(encoding="utf-8")
+        with wake_state_path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_WAKE_STATE_BYTES + 1)
+        if len(raw_bytes) > _MAX_WAKE_STATE_BYTES:
+            return None
+        raw = raw_bytes.decode("utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -217,13 +224,17 @@ def freeze_codex_conflict_conn(
     message_id: str,
     recipient: str,
 ) -> bool:
-    """Freeze a non-terminal wake row on cross-phase Codex route conflict."""
+    """Freeze a non-terminal pre-effect wake row on cross-phase Codex route conflict."""
     with Tx(conn, lock):
         cur = conn.execute(
             "UPDATE dispatches "
-            "SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', next_retry_at = NULL "
+            "SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
+            "next_retry_at = NULL, ownership_version = ownership_version + 1 "
             "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
-            "AND state IN ('persisted', 'queued')",
+            "AND state IN ('persisted', 'queued') "
+            "AND lease_owner NOT IN ('legacy:inflight', 'legacy:accepted', 'legacy:uncertain') "
+            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'legacy_owned', "
+            "'durable_no_submitter', 'codex_target_unknown')",
             (message_id, recipient),
         )
         return cur.rowcount > 0
@@ -337,9 +348,9 @@ def verify_queued_codex_routes(
     claimed = local_wake_claimed_ids_ro(Path(main_db).parent / "wake-dispatch.json") if main_db else set()
     corrupt_wake = is_wake_state_corrupt(claimed)
     kind_by_recipient: dict[str, CodexTargetKind] = {}
-    conflict_ids: list[int] = []
-    legacy_claimed_ids: list[int] = []
-    no_submitter_ids: list[int] = []
+    conflict_ids: list[tuple[int, int]] = []
+    legacy_claimed_ids: list[tuple[int, int]] = []
+    no_submitter_ids: list[tuple[int, int]] = []
     verified: dict[int, VerifiedCodexRow] = {}
     for row in rows:
         row_id = int(row["id"])
@@ -348,7 +359,7 @@ def verify_queued_codex_routes(
         route = str(row["route"])
         version = int(row["ownership_version"])
         if corrupt_wake or (route == "codex_remote" and (mid, recipient) in claimed):
-            conflict_ids.append(row_id)
+            conflict_ids.append((row_id, version))
             continue
         if codex_classifier is not None:
             if recipient not in kind_by_recipient:
@@ -361,13 +372,13 @@ def verify_queued_codex_routes(
                 "codex_local" if kind == "local" else ("codex_remote" if kind == "durable" else None)
             )
             if expected_route is None or expected_route != route or (kind != "local" and (mid, recipient) in claimed):
-                conflict_ids.append(row_id)
+                conflict_ids.append((row_id, version))
                 continue
         if route == "codex_local" and (mid, recipient) in claimed:
-            legacy_claimed_ids.append(row_id)
+            legacy_claimed_ids.append((row_id, version))
             continue
         if route == "codex_remote" and not has_remote_submitter:
-            no_submitter_ids.append(row_id)
+            no_submitter_ids.append((row_id, version))
             continue
         verified[row_id] = VerifiedCodexRow(
             row_id=row_id,
@@ -378,25 +389,28 @@ def verify_queued_codex_routes(
         )
     if conflict_ids or legacy_claimed_ids or no_submitter_ids:
         with Tx(conn, lock):
-            for row_id in conflict_ids:
+            for row_id, version in conflict_ids:
                 conn.execute(
                     "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
                     "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
-                    (row_id,),
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                    (row_id, version),
                 )
-            for row_id in legacy_claimed_ids:
+            for row_id, version in legacy_claimed_ids:
                 conn.execute(
                     "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
                     "ownership_version = ownership_version + 1 "
-                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
-                    (row_id,),
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                    (row_id, version),
                 )
-            for row_id in no_submitter_ids:
+            for row_id, version in no_submitter_ids:
                 conn.execute(
                     "UPDATE dispatches SET state = 'persisted', outcome_reason = 'durable_no_submitter', "
                     "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                    "WHERE id = ? AND state = 'queued' AND lease_owner = ''",
-                    (row_id,),
+                    "WHERE id = ? AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                    (row_id, version),
                 )
     return verified

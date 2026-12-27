@@ -13,12 +13,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fulcrum.codex_guard import verify_queued_codex_routes
+from fulcrum.codex_guard import is_wake_state_corrupt, local_wake_claimed_ids_ro, verify_queued_codex_routes
 from fulcrum.codex_ownership import (
     VerifiedCodexRow,
     dispatcher_has_remote_submitter,
     ensure_ownership_schema,
     is_codex_row_verified_for_reserve,
+    reconcile_legacy_claims_before_reserve,
 )
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, RouteAdapter, route_for_address
 from fulcrum.events_store import (
@@ -74,6 +75,7 @@ class EventDispatcher:
         legacy_inbox_dir: Path | None = None,
         extra_wake_fd: int | None = None,
         codex_classifier: Callable[[str], str] | None = None,
+        remote_submitter_ready: Callable[[], bool] | bool | None = None,
     ) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
@@ -90,6 +92,7 @@ class EventDispatcher:
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
             self._codex_classifier = codex_classifier
+            self._remote_submitter_ready = remote_submitter_ready
             self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
             self.max_attempts = max(1, int(max_attempts))
             self.max_hops = max(1, int(max_hops))
@@ -170,6 +173,8 @@ class EventDispatcher:
                 )
 
     def has_remote_submitter(self) -> bool:
+        if self._remote_submitter_ready is not None:
+            return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
         return dispatcher_has_remote_submitter(self)
 
     def route_modes(self) -> dict[str, str]:
@@ -412,6 +417,10 @@ class EventDispatcher:
         self.reconcile_startup(now=ts)
         self._reconcile_uncertain_rows(ts)
         assert self.conn is not None
+        claimed_local = local_wake_claimed_ids_ro(self.db_path.parent / "wake-dispatch.json")
+        reconcile_legacy_claims_before_reserve(
+            self.conn, self._lock, claimed_local, is_wake_state_corrupt(claimed_local)
+        )
         verified_codex = verify_queued_codex_routes(
             self.conn, self._lock, self._codex_classifier, has_remote_submitter=self.has_remote_submitter()
         )

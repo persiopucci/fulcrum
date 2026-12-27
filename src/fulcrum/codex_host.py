@@ -8,7 +8,6 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Any
 
@@ -132,27 +131,43 @@ def _parse_single_record(
     )
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _strict_loads(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("non-finite JSON constant")),
+    )
+
+
 def _decode_payload(raw: bytes | str | Mapping[str, Any], *, max_bytes: int) -> object:
     if isinstance(raw, bytes):
         if len(raw) > max_bytes:
             raise ValueError("host metadata payload exceeds max_bytes")
-        text = raw.decode("utf-8")
-        return json.loads(
-            text,
-            parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("non-finite JSON constant")),
-        )
+        return _strict_loads(raw.decode("utf-8"))
     if isinstance(raw, str):
         if len(raw.encode("utf-8")) > max_bytes:
             raise ValueError("host metadata payload exceeds max_bytes")
-        return json.loads(
-            raw,
-            parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("non-finite JSON constant")),
-        )
+        return _strict_loads(raw)
     if isinstance(raw, Mapping):
-        encoded = json.dumps(raw, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        if len(encoded) > max_bytes:
-            raise ValueError("host metadata payload exceeds max_bytes")
-        return json.loads(encoded.decode("utf-8"))
+        encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+        chunks: list[bytes] = []
+        total = 0
+        for part in encoder.iterencode(raw):
+            b = part.encode("utf-8")
+            total += len(b)
+            if total > max_bytes:
+                raise ValueError("host metadata payload exceeds max_bytes")
+            chunks.append(b)
+        return _strict_loads(b"".join(chunks).decode("utf-8"))
     raise ValueError("unsupported host metadata payload type")
 
 
@@ -265,13 +280,17 @@ def _classify_payload(
     return "unknown"
 
 
-class _BoundedSourceRunner:
-    """Runs a read-only source callable with a real wall-clock timeout."""
+_MAX_INFLIGHT_PROBES = 4
 
-    def __init__(self, timeout_s: float) -> None:
+
+class _BoundedSourceRunner:
+    """Runs read-only source probes on capped daemon threads with real wall-clock timeout."""
+
+    def __init__(self, timeout_s: float, *, max_inflight: int = _MAX_INFLIGHT_PROBES) -> None:
         self._timeout_s = max(0.01, min(5.0, float(timeout_s)))
+        self._max_inflight = max(1, int(max_inflight))
         self._lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = None
+        self._inflight = 0
 
     def call(
         self,
@@ -279,21 +298,35 @@ class _BoundedSourceRunner:
         address: str,
     ) -> tuple[bool, bytes | str | Mapping[str, Any] | None, Exception | None]:
         with self._lock:
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="codex-host-ro")
-            ex = self._executor
-        future = ex.submit(source, address, self._timeout_s)
+            if self._inflight >= self._max_inflight:
+                return False, None, TimeoutError("host metadata probe pool saturated")
+            self._inflight += 1
+
+        done = threading.Event()
+        outcome: list[tuple[bytes | str | Mapping[str, Any] | None, Exception | None]] = []
+
+        def _worker() -> None:
+            try:
+                outcome.append((source(address, self._timeout_s), None))
+            except Exception as exc:
+                outcome.append((None, exc))
+            finally:
+                with self._lock:
+                    self._inflight -= 1
+                done.set()
+
         try:
-            return True, future.result(timeout=self._timeout_s), None
-        except FuturesTimeoutError as exc:
-            # Detach timed-out executor without blocking the caller on hung I/O.
-            with self._lock:
-                if self._executor is ex:
-                    self._executor = None
-            ex.shutdown(wait=False, cancel_futures=True)
-            return False, None, exc
+            thread = threading.Thread(target=_worker, name="codex-host-ro", daemon=True)
+            thread.start()
         except Exception as exc:
-            return True, None, exc
+            with self._lock:
+                self._inflight -= 1
+            return False, None, exc
+
+        if not done.wait(timeout=self._timeout_s):
+            return False, None, TimeoutError("host metadata probe timed out")
+        payload, err = outcome[0]
+        return True, payload, err
 
 
 def build_codex_classifier(

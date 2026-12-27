@@ -110,7 +110,7 @@ def verify(peers, runtime, challenge, packet):
 
 
 class Router:
-    def __init__(self, bus, *, codex_classifier=None):
+    def __init__(self, bus, *, codex_classifier=None, remote_submitter_ready=None):
         _require_cryptography()
         self.bus = bus
         self.lock = threading.Lock()
@@ -118,7 +118,7 @@ class Router:
         self.state = bus.root / "routing.json"
         self.codex_classifier = codex_classifier
         self.wakes = WakeQueue(bus, codex_classifier=codex_classifier)
-        self.events = BrokerEventsBridge(bus, codex_classifier=codex_classifier)
+        self.events = BrokerEventsBridge(bus, codex_classifier=codex_classifier, remote_submitter_ready=remote_submitter_ready)
 
     def _sync_reply_hop(self, corr, hop, now):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}

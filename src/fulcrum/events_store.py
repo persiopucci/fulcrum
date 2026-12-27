@@ -515,10 +515,10 @@ def cli_events(
         lock = threading.RLock()
         conn = open_private_sqlite(target_db)
         try:
+            from fulcrum.codex_ownership import ensure_ownership_schema
+
             conn.executescript(SCHEMA_SQL)
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
-            if "ownership_version" not in cols:
-                conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
+            ensure_ownership_schema(conn, lock)
             init_default_routes(conn, lock)
             ts = time.time()
             with Tx(conn, lock):
