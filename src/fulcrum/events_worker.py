@@ -28,6 +28,7 @@ from fulcrum.events_adapters import (
     RouteAdapter,
 )
 from fulcrum.notify import load_config
+from fulcrum.notify_verify import canonical_bus_root
 from fulcrum.storage import StorageLayout, ensure_private_dir
 
 
@@ -144,13 +145,14 @@ def main(argv: list[str] | None = None) -> int:
 
     bus = Bus(layout)
     db_path = Path(args.db) if args.db else (bus.root / "dispatch.sqlite3")
+    cfg_path = args.config if args.config is not None else (layout.config_dir / "notify.json")
+    cfg = load_config(cfg_path)
     try:
-        db_path = validate_canonical_bus_db(bus.root, db_path)
+        root = canonical_bus_root(layout.inbox_dir, cfg)
+        db_path = validate_canonical_bus_db(root, db_path)
     except ValueError as exc:
         print(f"fulcrum-events: {exc}", file=sys.stderr, flush=True)
         return 2
-    cfg_path = args.config if args.config is not None else (layout.config_dir / "notify.json")
-    cfg = load_config(cfg_path)
     adapters = build_live_adapters(layout, notify_cfg=cfg)
 
     lock_path = bus.root / "events-worker.lock"

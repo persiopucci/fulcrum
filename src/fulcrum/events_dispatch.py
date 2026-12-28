@@ -1,13 +1,10 @@
-"""Atomic persist-conflict resolution and pre-effect revalidation helpers for EventDispatcher."""
+"""Atomic persist-conflict resolution for EventDispatcher."""
 
 from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Callable
-from pathlib import Path
 
-from fulcrum.codex_guard import snapshot_wake_dispatch_state
 from fulcrum.events_adapters import DispatchTarget
 from fulcrum.events_store import Tx
 
@@ -43,6 +40,15 @@ def persist_intent_resolved_tx(
 ) -> tuple[bool, tuple[str, str, str, str]]:
     """Insert or reconcile an intent row inside BEGIN IMMEDIATE; return (inserted_new, eff_tuple)."""
     with Tx(conn, lock):
+        # A tentative route is only for shadow observation. Recheck mode after
+        # waiting for the writer, without turning an unknown into local proof.
+        if not authoritative_route and target.route == "codex_local" and not reason:
+            if conn.execute(
+                "SELECT 1 FROM routes WHERE route = ? AND mode IN ('legacy', 'observe')",
+                (target.route,),
+            ).fetchone() is None:
+                reason = "codex_target_unknown"
+                authoritative_route = True
         ex = conn.execute(
             "SELECT id, route, state, outcome_reason, lease_owner FROM dispatches "
             "WHERE message_id = ? AND recipient = ? AND event_type = ?",
@@ -60,9 +66,16 @@ def persist_intent_resolved_tx(
                 and ex_lease not in _ACTIVE_OWNED_LEASES
                 and ex_reason in _PRE_EFFECT_REASONS
             )
-            if is_pre_effect and target.route in ("codex_local", "codex_remote") and (
-                (authoritative_route and ex_route != target.route) or reason == "codex_target_ambiguous"
-            ):
+            # Two writers may agree on a route but disagree on whether there
+            # is sufficient host evidence or an authorized submitter.
+            blocked = {"codex_target_unknown", "durable_no_submitter"}
+            conflict = reason == "codex_target_ambiguous" or (
+                authoritative_route and (
+                    ex_route != target.route
+                    or (reason != ex_reason and (reason in blocked or ex_reason in blocked))
+                )
+            )
+            if is_pre_effect and target.route in ("codex_local", "codex_remote") and conflict:
                 conn.execute(
                     "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
                     "next_retry_at = NULL, ownership_version = ownership_version + 1 WHERE id = ?",
@@ -106,121 +119,3 @@ def persist_intent_resolved_tx(
         ).fetchone()
         eff = (str(row["route"]), str(row["state"]), str(row["outcome_reason"]), str(row["lease_owner"]))
     return (ex is None), eff
-
-
-def freeze_corrupt_wake_state_in_tx(conn: sqlite3.Connection) -> None:
-    """Freeze queued Codex rows and mark queued AGY rows legacy_owned when wake-dispatch.json is corrupt."""
-    conn.execute(
-        "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
-        "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-        "WHERE state = 'queued' AND route IN ('codex_local', 'codex_remote') "
-        "AND lease_owner = '' AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')"
-    )
-    conn.execute(
-        "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
-        "ownership_version = ownership_version + 1 "
-        "WHERE state = 'queued' AND route IN ('agy_gui', 'agy_cli') "
-        "AND lease_owner = '' AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')"
-    )
-
-
-def revalidate_before_effect_tx(
-    conn: sqlite3.Connection,
-    lock: threading.RLock,
-    db_path: Path,
-    rows: list[sqlite3.Row],
-    worker_id: str,
-    fresh_ts: float,
-    expected_wake_digest: str,
-    is_revoked: Callable[[str], bool],
-) -> list[sqlite3.Row]:
-    """Revalidate expiry, revocation, state, owner, mode, and wake receipt at the point of no return.
-
-    Once this transaction commits and returns a row, adapter.dispatch begins and any
-    subsequent revert_route can only reconcile the row to queued/uncertain.
-    """
-    live: list[sqlite3.Row] = []
-    with Tx(conn, lock):
-        cur_snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
-        for row in rows:
-            row_id = int(row["id"])
-            route = str(row["route"])
-            expected_ver = int(row["ownership_version"]) + 1
-            cur = conn.execute(
-                "SELECT state, lease_owner, ownership_version, expires_at_epoch, sender, recipient "
-                "FROM dispatches WHERE id = ?",
-                (row_id,),
-            ).fetchone()
-            mode_row = conn.execute("SELECT mode FROM routes WHERE route = ?", (route,)).fetchone()
-            if cur is None or mode_row is None or str(mode_row["mode"]) != "active":
-                continue
-            if str(cur["state"]) != "attempting" or str(cur["lease_owner"]) != worker_id or int(cur["ownership_version"]) != expected_ver:
-                continue
-            if cur_snap.corrupt:
-                if route in ("codex_local", "codex_remote"):
-                    conn.execute(
-                        "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
-                        "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                        "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                        (row_id, worker_id),
-                    )
-                elif route in ("agy_gui", "agy_cli"):
-                    conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = 'legacy_owned', "
-                        "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                        "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                        (row_id, worker_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = '', lease_owner = '', "
-                        "attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
-                        "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                        "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                        (row_id, worker_id),
-                    )
-                continue
-            if route in ("codex_local", "codex_remote"):
-                if (str(row["message_id"]), str(cur["recipient"])) in cur_snap.claimed:
-                    if route == "codex_remote":
-                        conn.execute(
-                            "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
-                            "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                            "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                            (row_id, worker_id),
-                        )
-                    else:
-                        conn.execute(
-                            "UPDATE dispatches SET state = 'queued', outcome_reason = 'legacy_owned', "
-                            "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                            "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                            (row_id, worker_id),
-                        )
-                    continue
-                if cur_snap.digest != expected_wake_digest:
-                    conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = '', lease_owner = '', "
-                        "attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
-                        "next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                        "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                        (row_id, worker_id),
-                    )
-                    continue
-            if float(cur["expires_at_epoch"]) <= fresh_ts:
-                conn.execute(
-                    "UPDATE dispatches SET state = 'queued', outcome_reason = 'expired', "
-                    "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                    (row_id, worker_id),
-                )
-                continue
-            if is_revoked(str(cur["sender"])) or is_revoked(str(cur["recipient"])):
-                conn.execute(
-                    "UPDATE dispatches SET state = 'queued', outcome_reason = 'revoked', "
-                    "lease_owner = '', next_retry_at = NULL, ownership_version = ownership_version + 1 "
-                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ?",
-                    (row_id, worker_id),
-                )
-                continue
-            live.append(row)
-    return live

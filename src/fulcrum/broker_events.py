@@ -296,7 +296,7 @@ class BrokerEventsBridge:
                         if handled or _is_settled_or_active(fresh[1], fresh[2], fresh[3]):
                             return DeliveryDecision(
                                 message_id, target, fresh[0], modes.get(fresh[0], "legacy"),
-                                "local" if fresh[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                                decision.codex_kind, "events-handled", self.codex_policy,
                             )
             elif decision.guard_reason == "codex_target_ambiguous":
                 cur_row = _read_wake_row_ro(self.db_path, message_id, target)
@@ -305,7 +305,7 @@ class BrokerEventsBridge:
                 ):
                     return DeliveryDecision(
                         message_id, target, cur_row[0], modes.get(cur_row[0], "legacy"),
-                        "local" if cur_row[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                        decision.codex_kind, "events-handled", self.codex_policy,
                     )
             if decision.guard_reason is None and decision.mode != "active" and handled:
                 return DeliveryDecision(message_id, target, decision.route, decision.mode, decision.codex_kind, "events-handled")
@@ -362,7 +362,6 @@ class BrokerEventsBridge:
         disp = self._dispatcher()
         modes = disp.route_modes()
         persist_guard: str | None = None
-        conflict_with_existing = False
         decision: DeliveryDecision
         if recipient.startswith("codex:"):
             existing_rec = disp.get_record(message_id, recipient)
@@ -372,7 +371,7 @@ class BrokerEventsBridge:
                 else None
             )
             claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
-            decision, persist_guard, conflict_with_existing = resolve_codex_decision(
+            decision, persist_guard, _ = resolve_codex_decision(
                 message_id,
                 recipient,
                 persisted=persisted,
@@ -420,21 +419,11 @@ class BrokerEventsBridge:
             outcome_reason_override=persist_guard,
             authoritative_route=(not is_tentative_unknown),
         )
-        if conflict_with_existing:
-            if self.freeze_conflict(message_id, recipient):
-                eff_reason = "codex_target_ambiguous"
-            else:
-                cur_rec = disp.get_record(message_id, recipient)
-                if cur_rec is not None:
-                    eff_route = str(cur_rec["route"])
-                    eff_state = str(cur_rec["state"])
-                    eff_reason = str(cur_rec["outcome_reason"])
-                    eff_lease = str(cur_rec["lease_owner"])
         is_already_active = _is_settled_or_active(eff_state, eff_reason, eff_lease)
         if recipient.startswith("codex:") and (
             eff_route != decision.route
             or eff_reason in FROZEN_CODEX_REASONS
-            or (is_already_active and decision.guard_reason == "codex_target_ambiguous")
+            or is_already_active
         ):
             if eff_reason in FROZEN_CODEX_REASONS:
                 eff_kind: CodexTargetKind = (
@@ -444,7 +433,7 @@ class BrokerEventsBridge:
                 )
                 eff_guard: str | None = eff_reason
             elif is_already_active:
-                eff_kind = "local" if eff_route == "codex_local" else "durable"
+                eff_kind = decision.codex_kind or "unknown"
                 eff_guard = "events-handled"
             elif is_tentative_unknown and eff_route != decision.route:
                 eff_kind = "unknown"

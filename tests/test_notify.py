@@ -58,7 +58,7 @@ def _env(inbox: Path, to: str, mid: str, sender="codex:aaaa", age=10.0, acked=Fa
 
 def _setup(tmp_path: Path, **over):
     cfg = {**notify.DEFAULTS, "recipients": "all", "webhook_url": "https://example.invalid/notify", **over}
-    paths = {"inbox": tmp_path / "inbox", "state": tmp_path / "state", "config": tmp_path / "c.json"}
+    paths = {"inbox": tmp_path / "inbox", "state": tmp_path / "notify-state", "config": tmp_path / "c.json"}
     return paths, cfg, FakeEffects(cfg)
 
 
@@ -69,7 +69,8 @@ def _init(paths, cfg, fx):
 
 
 def test_enrolled_grok_recipient_is_eligible_without_second_allowlist(tmp_path: Path) -> None:
-    peers = tmp_path / "peers.json"
+    peers = tmp_path / "bus-v1" / "peers.json"
+    peers.parent.mkdir()
     peers.write_text(json.dumps({"grok:approved-bot": "public-key"}))
     paths, cfg, fx = _setup(tmp_path, recipients="enrolled", peers_file=str(peers))
     _init(paths, cfg, fx)
@@ -354,7 +355,8 @@ def test_concurrent_run_is_skipped_by_lock(tmp_path: Path) -> None:
 
 
 def test_only_enrolled_recipients_are_announced(tmp_path: Path) -> None:
-    peers = tmp_path / "peers.json"
+    peers = tmp_path / "bus-v1" / "peers.json"
+    peers.parent.mkdir()
     peers.write_text(json.dumps({"grok:fixture-delta": "00"}))
     paths, cfg, fx = _setup(tmp_path, recipients="enrolled", peers_file=str(peers))
     _init(paths, cfg, fx)

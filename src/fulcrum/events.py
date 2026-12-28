@@ -24,7 +24,10 @@ from fulcrum.codex_ownership import (
     reconcile_legacy_claims_before_reserve,
 )
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, RouteAdapter, route_for_address
-from fulcrum.events_dispatch import freeze_corrupt_wake_state_in_tx, persist_intent_resolved_tx, revalidate_before_effect_tx
+from fulcrum.events_dispatch import persist_intent_resolved_tx
+from fulcrum.events_revalidate import (
+    WAKE_RECEIPT_ROUTES, broker_transaction_busy, freeze_corrupt_wake_state_in_tx, revalidate_before_effect_tx,
+)
 from fulcrum.events_store import (
     ROUTE_MODES, SCHEMA_SQL, STATES, Tx, apply_individual_results, cli_events,
     fetch_active_candidate_page, init_default_routes, insert_observe_decisions,
@@ -153,8 +156,8 @@ class EventDispatcher:
             raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES:
             raise ValueError(f"Invalid mode {mode!r}")
-        ts = time.time() if now is None else float(now)
         with self._tx():
+            ts = time.time() if now is None else float(now)
             assert self.conn is not None
             self.conn.execute(
                 "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
@@ -289,6 +292,7 @@ class EventDispatcher:
         for row in rows:
             adapter = self._adapters.get(row["route"])
             probed = adapter.probe_status(row_to_target(row)) if adapter is not None else None
+            lease = (row["id"], row["lease_owner"], row["ownership_version"])
             with self._tx():
                 assert self.conn is not None
                 if probed in ("accepted", "native_started"):
@@ -296,22 +300,25 @@ class EventDispatcher:
                     cur = self.conn.execute(
                         "UPDATE dispatches SET state = ?, outcome_reason = '', "
                         "accepted_at = COALESCE(accepted_at, ?), next_retry_at = NULL "
-                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
-                        (new_state, ts, row["id"]),
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain' "
+                        "AND lease_owner = ? AND ownership_version = ?",
+                        (new_state, ts, *lease),
                     )
                     resolved += cur.rowcount
                 elif row["attempts"] >= self.max_attempts:
                     # Exhausted uncertain rows settle cleanly without looping or blind-resending.
                     self.conn.execute(
                         "UPDATE dispatches SET outcome_reason = 'uncertain_exhausted', next_retry_at = NULL "
-                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
-                        (row["id"],),
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain' "
+                        "AND lease_owner = ? AND ownership_version = ?",
+                        lease,
                     )
                 else:
                     self.conn.execute(
                         "UPDATE dispatches SET attempts = attempts + 1, next_retry_at = ? "
-                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
-                        (ts + self.base_backoff_s * (2 ** min(row["attempts"], 5)), row["id"]),
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain' "
+                        "AND lease_owner = ? AND ownership_version = ?",
+                        (ts + self.base_backoff_s * (2 ** min(row["attempts"], 5)), *lease),
                     )
         return resolved
 
@@ -335,9 +342,11 @@ class EventDispatcher:
             cur_snap = snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json")
             if cur_snap.corrupt:
                 freeze_corrupt_wake_state_in_tx(self.conn)
-                return []
-            if expected_wake_digest is not None and cur_snap.digest != expected_wake_digest:
-                return []
+            wake_changed = cur_snap.corrupt or (
+                expected_wake_digest is not None and cur_snap.digest != expected_wake_digest
+            )
+            if verified_codex and broker_transaction_busy(self.db_path.parent):
+                verified_codex = {}
             inflight, blocked_corrs = load_reservation_state(self.conn, ts)
             eligible_by_recipient: dict[str, list[sqlite3.Row]] = {}
             earliest_by_corr: dict[str, tuple[float, int]] = {}
@@ -366,6 +375,8 @@ class EventDispatcher:
                     prev_el = earliest_by_corr.get(corr)
                     if prev_el is None or row_key < prev_el:
                         earliest_by_corr[corr] = row_key
+                    if wake_changed and row["route"] in WAKE_RECEIPT_ROUTES:
+                        continue
                     if not is_codex_row_verified_for_reserve(row, verified_codex, expected_wake_digest=cur_snap.digest):
                         continue
                     eligible_by_recipient.setdefault(row["recipient"], []).append(row)
@@ -422,7 +433,7 @@ class EventDispatcher:
         self,
         rows: list[sqlite3.Row],
         worker_id: str,
-        fresh_ts: float,
+        fresh_ts: Callable[[], float],
         expected_wake_digest: str,
     ) -> list[sqlite3.Row]:
         assert self.conn is not None
@@ -465,12 +476,9 @@ class EventDispatcher:
         batch = self._reserve_batch(
             worker_id, post_verify_ts, verified_codex, max_batch=max_batch, expected_wake_digest=wake_snap.digest
         )
-        if not batch:
-            return 0
-        batch = self._revalidate_before_effect(batch, worker_id, _fresh_ts(), wake_snap.digest)
-        if not batch:
-            return 0
-        ts = _fresh_ts()
+
+        def revalidate(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+            return self._revalidate_before_effect(rows, worker_id, _fresh_ts, wake_snap.digest)
 
         dispatched = 0
         by_route: dict[str, list[sqlite3.Row]] = {}
@@ -479,29 +487,34 @@ class EventDispatcher:
 
         for route, group in by_route.items():
             adapter = self._adapters.get(route)
-            if route == "grok" and adapter is not None and len(group) > 1:
-                eligible: list[sqlite3.Row] = []
-                excluded: list[tuple[sqlite3.Row, AdapterResult]] = []
-                is_elig_fn = getattr(adapter, "is_eligible", None)
-                for r in group:
-                    if callable(is_elig_fn) and not is_elig_fn(row_to_target(r)):
-                        excluded.append((r, AdapterResult(outcome="refused", reason="excluded_by_grok_names")))
-                    else:
-                        eligible.append(r)
-                if excluded:
-                    self._apply_individual_results(excluded, ts)
-                    dispatched += len(excluded)
-                chunk_size = max(1, int(getattr(adapter, "max_batch", len(eligible) or 1)))
-                for start in range(0, len(eligible), chunk_size):
-                    chunk = eligible[start : start + chunk_size]
-                    targets = [row_to_target(r) for r in chunk]
+            grok_batch = route == "grok" and adapter is not None and len(group) > 1
+            chunk_size = 1
+            if grok_batch:
+                is_eligible = getattr(adapter, "is_eligible", None)
+                if callable(is_eligible):
+                    eligible: list[sqlite3.Row] = []
+                    excluded: list[sqlite3.Row] = []
+                    for row in group:
+                        (eligible if is_eligible(row_to_target(row)) else excluded).append(row)
+                    refused = AdapterResult("refused", "excluded_by_grok_names")
+                    if rejected := revalidate(excluded):
+                        self._apply_individual_results([(row, refused) for row in rejected], _fresh_ts())
+                        dispatched += len(rejected)
+                    group = eligible
+                chunk_size = max(1, int(getattr(adapter, "max_batch", len(group))))
+            for start in range(0, len(group), chunk_size):
+                live = revalidate(group[start : start + chunk_size])
+                if not live:
+                    continue
+                if adapter is None:
+                    result = AdapterResult("unavailable", "missing_adapter")
+                elif grok_batch:
+                    targets = [row_to_target(row) for row in live]
                     result = adapter.dispatch(targets[0], batch=targets)
-                    self._apply_individual_results([(row, result) for row in chunk], ts)
-                    dispatched += len(chunk)
-                continue
-            results = [(row, AdapterResult("unavailable", "missing_adapter") if adapter is None else adapter.dispatch(row_to_target(row))) for row in group]
-            self._apply_individual_results(results, ts)
-            dispatched += len(group)
+                else:
+                    result = adapter.dispatch(row_to_target(live[0]))
+                self._apply_individual_results([(row, result) for row in live], _fresh_ts())
+                dispatched += len(live)
         return dispatched
 
     def _apply_individual_results(self, items: list[tuple[sqlite3.Row, AdapterResult]], ts: float) -> None:

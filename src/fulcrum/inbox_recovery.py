@@ -21,6 +21,9 @@ from fulcrum.codex_guard import (
 )
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import DispatchTarget
+from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
+from fulcrum.notify_history import read_notify_history, retain_legacy_rows
+from fulcrum.notify_verify import read_envelope
 
 MAX_SKIP_CACHE_ENTRIES = 8192
 SAFETY_RESCAN_SECONDS = 300.0
@@ -67,6 +70,9 @@ def recover_signed_inbox(
     ts = time.time() if now is None else float(now)
     now_mono = time.monotonic()
     inbox_dir: Path = bus.layout.inbox_dir
+    history = read_notify_history(bus.root)
+    assert disp.conn is not None
+    retain_legacy_rows(disp.conn, disp._lock, history)
     if not inbox_dir.is_dir():
         return 0
     peers = bus.peers()
@@ -138,11 +144,20 @@ def recover_signed_inbox(
                             if addr not in codex_kind_by_addr:
                                 codex_kind_by_addr[addr] = classify_codex_target(addr, codex_classifier=effective_clf)
                             k_known = codex_kind_by_addr[addr]
-                            if k_known != "unknown":
-                                exp_r = "codex_local" if k_known == "local" else "codex_remote"
-                                if known_entry[0] != exp_r or (k_known != "local" and (mid, addr) in claimed_local):
-                                    assert disp.conn is not None
-                                    freeze_codex_conflict_conn(disp.conn, disp._lock, mid, addr)
+                            remote = known_entry[0] == "codex_remote"
+                            runnable = known_entry[2] in ("", "pre_send_failed", "unavailable")
+                            conflict = (
+                                k_known == "ambiguous"
+                                or (k_known == "local" and remote)
+                                or (k_known == "durable" and not remote)
+                                or (remote and (mid, addr) in claimed_local)
+                                or (remote and runnable and (
+                                    (k_known == "unknown" and effective_policy == "strict")
+                                    or (k_known == "durable" and not has_remote)
+                                ))
+                            )
+                            if conflict:
+                                freeze_codex_conflict_conn(disp.conn, disp._lock, mid, addr)
                     continue
                 env_path_str = env_entry.path
                 try:
@@ -163,15 +178,14 @@ def recover_signed_inbox(
                             skip_cache[env_path_str] = cached
                             continue
                 try:
-                    raw_text = Path(env_path_str).read_text(encoding="utf-8")
-                except UnicodeError:
+                    raw = read_envelope(inbox_dir, Path(env_path_str))
+                except (ValueError, RecursionError):
                     if skip_cache is not None:
                         _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 except OSError:
                     continue
                 try:
-                    raw = json.loads(raw_text)
                     frame = verify_delivery(raw, addr, mid, peers)
                 except (ValueError, KeyError, TypeError, OverflowError, RecursionError, InvalidSignature):
                     if skip_cache is not None:
@@ -225,8 +239,10 @@ def recover_signed_inbox(
                         if skip_cache is not None:
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                         continue
-                    if corrupt_wake or (mid, addr) in claimed_local:
+                    if route in WAKE_RECEIPT_ROUTES and (corrupt_wake or (mid, addr) in claimed_local):
                         guard_reason = "legacy_owned"
+                if guard_reason is None and history.holds(mid, route):
+                    guard_reason = "legacy_owned"
                 policy = str(frame.get("notification_policy") or "queue")
                 is_reply = bool(frame.get("in_reply_to"))
                 target = DispatchTarget(

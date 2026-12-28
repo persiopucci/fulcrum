@@ -185,7 +185,7 @@ class WakeQueue:
             raise ValueError("Corrupt wake dispatch state")
         return data
 
-    def attempt(self, target, message_id, *, _trusted_local=False):
+    def attempt(self, target: str, message_id: str, *, _trusted_local: bool = False) -> tuple[str, bool]:
         """Claim a signed unread message before any external dispatch attempt."""
         dispatch_db = self.bus.root / "dispatch.sqlite3"
         if self._read_valid_state() is None:
@@ -401,7 +401,7 @@ class WakeQueue:
         print(json.dumps(dict(event="broker_wake_rearmed", message_id=message_id, sender=sender)), flush=True)
         return {"message_id": message_id, "status": "retry"}
 
-    def recover(self):
+    def recover(self) -> None:
         if self._read_valid_state() is None:
             print(json.dumps(dict(event="broker_wake_recovery_error", error="CorruptWakeState")), flush=True)
             return

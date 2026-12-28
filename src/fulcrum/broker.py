@@ -156,7 +156,7 @@ class Router:
                     return result
             if decision is None:
                 result["notification"] = "inbox"
-            elif decision.guard_reason == "durable_no_submitter" or decision.codex_kind == "ambiguous":
+            elif decision.guard_reason in ("durable_no_submitter", "events-handled") or decision.codex_kind == "ambiguous":
                 result["notification"] = "inbox"
                 result["wake_status"] = decision.guard_reason
             elif decision.codex_kind == "unknown" and decision.guard_reason is not None:

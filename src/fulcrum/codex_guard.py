@@ -395,7 +395,7 @@ def verify_queued_codex_routes(
     wake_snapshot: WakeStateSnapshot | None = None,
 ) -> dict[int, VerifiedCodexRow]:
     """Validate queued Codex rows and check durable_no_submitter conflicts without holding SQLite locks."""
-    _ = _normalize_policy(codex_policy)
+    policy = _normalize_policy(codex_policy)
     with lock:
         rows = conn.execute(
             """
@@ -470,8 +470,10 @@ def verify_queued_codex_routes(
                     "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_unknown', "
                     "next_retry_at = NULL, ownership_version = ownership_version + 1 "
                     "WHERE id = ? AND state = 'queued' AND lease_owner = '' AND ownership_version = ? "
-                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
-                    (row_id, version),
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') "
+                    "AND NOT (? = 'transition_observe' AND route = 'codex_local' AND EXISTS ("
+                    "SELECT 1 FROM routes WHERE route = dispatches.route AND mode IN ('legacy', 'observe')))",
+                    (row_id, version, policy),
                 )
             for row_id, version in legacy_claimed_ids:
                 conn.execute(

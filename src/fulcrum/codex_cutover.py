@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +11,9 @@ from pathlib import Path
 from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, classify_codex_target, snapshot_wake_dispatch_state
 from fulcrum.codex_ownership import ensure_ownership_schema
 from fulcrum.events_store import SCHEMA_SQL, Tx, init_default_routes, open_private_sqlite
+from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
+from fulcrum.notify_history import read_notify_history
+from fulcrum.notify_verify import _read_bounded_regular, verified_wake
 
 NOTIFY_LEASE_INFLIGHT = "notify:inflight"
 NOTIFY_LEASE_RETRY = "notify:retry"
@@ -41,7 +42,7 @@ def validate_canonical_bus_db(bus_root: Path, db_path: Path) -> Path:
     """Reject any dispatch DB path other than the canonical <bus_root>/dispatch.sqlite3."""
     expected = (bus_root.expanduser().resolve() / "dispatch.sqlite3")
     actual = db_path.expanduser().resolve()
-    if actual != expected:
+    if bus_root.is_symlink() or db_path.is_symlink() or actual != expected:
         raise ValueError(f"Non-canonical dispatch database path for bus root: {actual} != {expected}")
     return actual
 
@@ -50,56 +51,19 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
-_MAX_PEERS_BYTES = 1024 * 1024
-_MAX_ENV_BYTES = 256 * 1024
-
-
-def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
+def _ack_diagnostic(bus_root: Path, mid: str, recipient: str) -> str:
+    """An empty or malformed artifact is grounds for retention, never proof of ACK."""
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{path.name} is not a regular file")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(data) > max_bytes:
-        raise ValueError(f"{path.name} exceeds max bytes")
-    return data
-
-
-def _has_live_unread_signed_envelope(db_path: Path, message_id: str, recipient: str, ts: float) -> bool:
-    """Return True iff a live, unread, verified signed bus.v1 wake envelope exists for this row."""
-    from fulcrum.bus import InvalidSignature, verify_delivery
-
-    if ":" not in recipient:
-        return False
-    rt, sid = recipient.split(":", 1)
-    bus_root = db_path.parent
-    ack_path = bus_root / "acks" / rt / sid / f"{message_id}.json"
-    if ack_path.is_symlink() or ack_path.is_file():
-        return False
-    env_path = bus_root.parent / "inbox" / rt / sid / f"{message_id}.json"
-    peers_path = bus_root / "peers.json"
-    try:
-        peers = json.loads(_read_bounded_regular(peers_path, _MAX_PEERS_BYTES).decode("utf-8"))
-        if not isinstance(peers, dict) or recipient not in peers:
-            return False
-        raw = json.loads(_read_bounded_regular(env_path, _MAX_ENV_BYTES).decode("utf-8"))
-        frame = verify_delivery(raw, recipient, message_id, peers)
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, InvalidSignature):
-        return False
-    if raw.get("acked") or frame.get("recipient_identity") != peers.get(recipient):
-        return False
-    if frame.get("notification_policy") != "wake":
-        return False
-    try:
-        return float(frame["expires_at_epoch"]) > ts
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
+        rt, sid = recipient.split(":", 1)
+        data = _read_bounded_regular(bus_root / "acks" / rt / sid / f"{mid}.json", 262144, root=bus_root)
+        ack = json.loads(data.decode("utf-8"))
+        if isinstance(ack, dict) and isinstance(ack.get("receipt"), dict) and ack.get("signature"):
+            return "ack_artifact_present"
+    except FileNotFoundError:
+        return ""
+    except (ValueError, OSError, RecursionError):
+        return "ack_artifact_unverified"
+    return "ack_artifact_unverified"
 
 
 def promote_route_to_active_tx(
@@ -112,19 +76,20 @@ def promote_route_to_active_tx(
 ) -> int:
     """Promote route to active inside an existing BEGIN IMMEDIATE transaction.
 
-    Blocks promotion if wake-dispatch.json is corrupt. Marks historical, expired,
+    Blocks dependent routes if wake-dispatch.json is corrupt. Marks historical, expired,
     retried, claimed, or missing-envelope pre-cutover rows legacy_owned while
     leaving fresh unowned live signed deliveries runnable for the active worker.
     """
     snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
-    if snap.corrupt:
+    if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
         raise ValueError("Cannot promote route to active while wake-dispatch.json is corrupt")
     rows = conn.execute(
-        "SELECT id, message_id, recipient, outcome_reason, attempts, persisted_at, expires_at_epoch "
+        "SELECT id, message_id, recipient, outcome_reason, attempts, persisted_at, created_at_epoch, expires_at_epoch "
         "FROM dispatches WHERE route = ? AND state IN ('persisted', 'queued') "
         "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND lease_owner = ''",
         (route,),
     ).fetchall()
+    history = read_notify_history(db_path.parent)
     legacy_marked = 0
     for row in rows:
         row_id = int(row["id"])
@@ -134,9 +99,10 @@ def promote_route_to_active_tx(
             str(row["outcome_reason"]) == ""
             and int(row["attempts"]) == 0
             and float(row["expires_at_epoch"]) > ts
-            and (ts - float(row["persisted_at"])) <= fresh_window_s
+            and ts - min(float(row["persisted_at"]), float(row["created_at_epoch"])) <= fresh_window_s
             and (mid, recipient) not in snap.claimed
-            and _has_live_unread_signed_envelope(db_path, mid, recipient, ts)
+            and not history.holds(mid, route)
+            and verified_wake(db_path.parent, mid, recipient, ts, allow_broker=True) is not None
         )
         if is_fresh_unowned:
             conn.execute(
@@ -147,8 +113,9 @@ def promote_route_to_active_tx(
             continue
         cur = conn.execute(
             "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+            "last_error = COALESCE(NULLIF(?, ''), last_error), "
             "ownership_version = ownership_version + 1 WHERE id = ? AND lease_owner = ''",
-            (row_id,),
+            (_ack_diagnostic(db_path.parent, mid, recipient), row_id),
         )
         legacy_marked += cur.rowcount
     return legacy_marked
@@ -173,11 +140,12 @@ def acquire_notify_wake_reservation(
     """Claim persistent SQLite ownership for an initial signed bus.v1 notifier wake."""
     if recipient.startswith("codex:") and route != "codex_local":
         return "codex_target_ambiguous", False
-    pre_kind: str | None = None
-    eff_policy = "strict"
-    if recipient.startswith("codex:") and (codex_classifier is not None or codex_policy is not None):
-        eff_policy = codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
-        pre_kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+    if not recipient.startswith("codex:") and not (recipient.startswith("grok:") and route == "grok"):
+        return "ineligible", False
+    if db_path.parent.name != "bus-v1" or db_path.parent.is_symlink():
+        return "ineligible", False
+    db_path = validate_canonical_bus_db(db_path.parent, db_path)
+    pre_kind = classify_codex_target(recipient, codex_classifier=codex_classifier) if route == "codex_local" else None
     conn = open_private_sqlite(db_path)
     lock = threading.RLock()
     try:
@@ -196,14 +164,21 @@ def acquire_notify_wake_reservation(
                     return "codex_target_ambiguous", False
                 if (message_id, recipient) in snap.claimed:
                     return "events-handled", False
-                if pre_kind is not None:
-                    allow_trans_unknown = (
-                        pre_kind == "unknown"
-                        and eff_policy == "transition_observe"
-                        and mode_val in ("legacy", "observe")
-                    )
-                    if pre_kind != "local" and not allow_trans_unknown:
-                        return CODEX_GUARD_REASONS[pre_kind], False
+                allow_trans_unknown = (
+                    pre_kind == "unknown"
+                    and codex_classifier is not None
+                    and codex_policy == "transition_observe"
+                    and mode_val in ("legacy", "observe")
+                )
+                if pre_kind != "local" and not allow_trans_unknown:
+                    return CODEX_GUARD_REASONS[pre_kind or "unknown"], False
+            if read_notify_history(db_path.parent).holds(message_id, route):
+                return "events-handled", False
+            frame = verified_wake(db_path.parent, message_id, recipient, now)
+            if frame is None or sender != frame["from"]["address"] or correlation_id != frame["correlation_id"]:
+                return "ineligible", False
+            created_at_epoch = frame["created_at_epoch"]
+            expires_at_epoch = frame["expires_at_epoch"]
             row = conn.execute(
                 "SELECT id, route, state, outcome_reason, lease_owner "
                 "FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",
@@ -244,7 +219,7 @@ def acquire_notify_wake_reservation(
                     "source_type, expect_reply, is_receipt, is_terminal_reply, state, "
                     "outcome_reason, attempts, next_retry_at, persisted_at, "
                     "created_at_epoch, expires_at_epoch, attempt_started_at, lease_owner, ownership_version"
-                    ") VALUES (?, ?, ?, 'wake', ?, ?, 1, 'bus.v1', 1, 0, 0, 'persisted', "
+                    ") VALUES (?, ?, ?, 'wake', ?, ?, ?, 'bus.v1', 1, 0, 0, 'persisted', "
                     "'legacy_owned', ?, NULL, ?, ?, ?, ?, ?, 1)",
                     (
                         message_id,
@@ -252,6 +227,7 @@ def acquire_notify_wake_reservation(
                         route,
                         sender,
                         correlation_id,
+                        frame.get("hop", 1),
                         int(attempts),
                         float(now),
                         float(created_at_epoch),
@@ -276,6 +252,7 @@ def finalize_notify_wake_reservation(
     """Finalize notify:* lease status without disturbing worker or WakeQueue ownership."""
     if not db_path.exists() or db_path.stat().st_size == 0:
         return
+    db_path = validate_canonical_bus_db(db_path.parent, db_path)
     if final_status in ("notified", "queue-accepted", "woken"):
         lease = NOTIFY_LEASE_ACCEPTED
     elif final_status == "retry":
@@ -289,19 +266,21 @@ def finalize_notify_wake_reservation(
     try:
         ensure_ownership_schema(conn, lock)
         with Tx(conn, lock):
+            if lease == NOTIFY_LEASE_ACCEPTED and verified_wake(db_path.parent, message_id, recipient, now) is None:
+                lease = NOTIFY_LEASE_UNCERTAIN
             if lease == NOTIFY_LEASE_ACCEPTED:
                 conn.execute(
                     "UPDATE dispatches SET lease_owner = ?, accepted_at = COALESCE(accepted_at, ?), "
                     "ownership_version = ownership_version + 1 "
                     "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
-                    "AND lease_owner LIKE 'notify:%'",
+                    "AND lease_owner = 'notify:inflight'",
                     (lease, float(now), message_id, recipient),
                 )
             else:
                 conn.execute(
                     "UPDATE dispatches SET lease_owner = ?, ownership_version = ownership_version + 1 "
                     "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
-                    "AND lease_owner LIKE 'notify:%'",
+                    "AND lease_owner = 'notify:inflight'",
                     (lease, message_id, recipient),
                 )
     finally:

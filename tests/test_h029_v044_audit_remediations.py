@@ -636,6 +636,7 @@ def test_clean_context_audit_regressions(tmp_path: Path, monkeypatch: pytest.Mon
     st, ok = acquire_notify_wake_reservation(
         db_a1, message_id=mid_a1, recipient=LOCAL, route="codex_local", sender=SENDER,
         correlation_id="c-a1", created_at_epoch=now, expires_at_epoch=now + 3600, attempts=1, now=now,
+        codex_classifier=lambda _a: "local", codex_policy="strict",
     )
     assert st == "reserved" and ok is True
     finalize_notify_wake_reservation(db_a1, mid_a1, LOCAL, "queue-accepted", now=now)

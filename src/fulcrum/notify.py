@@ -36,7 +36,7 @@ from fulcrum.codex_cutover import (
     finalize_notify_wake_reservation,
     mark_notify_wake_rearmed,
 )
-from fulcrum.codex_guard import _WAKE_UUID_RE, classify_codex_target, freeze_codex_conflict_db
+from fulcrum.codex_guard import _WAKE_UUID_RE, _reject_duplicate_keys, classify_codex_target, freeze_codex_conflict_db
 from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
 from fulcrum.codex_queue import queue_notice
 from fulcrum.notify_plan import (
@@ -48,6 +48,7 @@ from fulcrum.notify_plan import (
     wake_text,
     webhook_payload,
 )
+from fulcrum.notify_verify import _read_bounded_regular, batch_still_eligible, canonical_bus_root, validate_notify_state
 from fulcrum.storage import StorageLayout
 
 __all__ = [
@@ -122,7 +123,8 @@ def new_state() -> dict[str, Any]:
 
 def load_state(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_bounded_regular(path, 16 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
         if isinstance(data, dict) and data.get("version") == 1:
             for key, default in new_state().items():
                 data.setdefault(key, default)
@@ -204,23 +206,8 @@ class Effects:
 
 
 def _layout_for_paths(paths: dict[str, Path], cfg: dict[str, Any]) -> StorageLayout:
-    peers_cfg = str(cfg.get("peers_file") or "").strip()
-    if peers_cfg:
-        peers_parent = Path(peers_cfg).expanduser().parent
-        state_dir = peers_parent.parent if peers_parent.name == "bus-v1" else paths["inbox"].parent
-    else:
-        state_dir = paths["inbox"].parent
-    return StorageLayout.resolve(config_dir=paths["config"].parent, state_dir=state_dir)
-
-
-# ---------------------------------------------------------------- cycle
-
-
-def _bus_dir_for_paths(paths: dict[str, Path], cfg: dict[str, Any]) -> Path:
-    peers_cfg = str(cfg.get("peers_file") or "").strip()
-    if peers_cfg:
-        return Path(peers_cfg).expanduser().parent
-    return paths["inbox"].parent / "bus-v1"
+    root = canonical_bus_root(paths["inbox"], cfg)
+    return StorageLayout.resolve(config_dir=paths["config"].parent, state_dir=root.parent)
 
 
 def _claim_initial_signed(
@@ -237,8 +224,10 @@ def _claim_initial_signed(
     for m in batch:
         mid = str(m["message_id"])
         to = str(m["to"])
-        if m.get("reminder") or m.get("type") != "bus.v1" or not _WAKE_UUID_RE.fullmatch(mid):
+        if m.get("type") != "bus.v1" or m.get("reminder"):
             claimed.append(m)
+            continue
+        if not _WAKE_UUID_RE.fullmatch(mid):
             continue
         route = "codex_local" if to.startswith("codex:") else ("grok" if to.startswith("grok:") else "")
         if not route:
@@ -297,9 +286,14 @@ def run_cycle(
     dry_run: bool = False,
     out: Callable[[str], None] = log,
 ) -> dict[str, Any]:
+    live = now is None
     now = time.time() if now is None else now
+    layout = _layout_for_paths(paths, cfg)
+    root = layout.state_dir / "bus-v1"
+    dispatch_db = root / "dispatch.sqlite3"
     summary: dict[str, Any] = {"notified": 0, "reminded": 0, "seeded": 0, "webhook_status": None, "wakes": {}, "busy": False}
     state_dir = paths["state"]
+    validate_notify_state(root, state_dir)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_fd = os.open(state_dir / "lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -311,10 +305,8 @@ def run_cycle(
         state_file = state_dir / "state.json"
         state = load_state(state_file)
         unread, finished, seen = scan(paths["inbox"], state, cfg, now)
-        layout = _layout_for_paths(paths, cfg)
         classifier = build_codex_classifier(layout)
         codex_policy = resolve_codex_policy(layout)
-        dispatch_db = _bus_dir_for_paths(paths, cfg) / "dispatch.sqlite3"
         decision = plan(
             unread, state, cfg, now, inbox=paths["inbox"], codex_classifier=classifier, codex_policy=codex_policy
         )
@@ -328,13 +320,22 @@ def run_cycle(
         changed = False
         dirty = lambda: not dry_run  # noqa: E731
 
-        def reserve(batch):
+        def reserve(batch: list[dict[str, Any]], digest: str | None = None) -> bool:
+            previous = state["failures"].copy()
             # A crash after dispatch must not replay an ambiguous delivery.
             for m in batch:
                 mid = m["message_id"]
                 attempts = state["failures"].get(mid, {}).get("attempts", 0) + 1
                 state["failures"][mid] = dict(to=m["to"], attempts=attempts, status="uncertain", at=now)
             _atomic_write(state_file, json.dumps(state, sort_keys=True) + "\n")
+
+            if batch_still_eligible(root, batch, time.time() if live else now, digest):
+                return True
+            # No call was made. Restore any prior backoff and permit a fresh reservation.
+            state["failures"] = previous
+            _atomic_write(state_file, json.dumps(state, sort_keys=True) + "\n")
+            _finalize_initial_signed(dispatch_db, batch, "retry", now)
+            return False
 
         def failed(m, retryable):
             rec = state["failures"][m["message_id"]]
@@ -379,9 +380,8 @@ def run_cycle(
                 out(f"Grok webhook is not configured; {len(grok_msgs)} messages pending")
             else:
                 grok_msgs = _claim_initial_signed(dispatch_db, grok_msgs, state, now, codex_classifier=classifier, codex_policy=codex_policy)
-                if grok_msgs:
+                if grok_msgs and reserve(grok_msgs):
                     payload = webhook_payload(grok_msgs)
-                    reserve(grok_msgs)
                     not_sent = False
                     try:
                         status = effects.post_webhook(payload, int(now))
@@ -424,7 +424,8 @@ def run_cycle(
                 if not msgs:
                     continue
                 text = wake_text(addr, msgs)
-                reserve(msgs)
+                if not reserve(msgs, decision["wake_digest"]):
+                    continue
                 ok = effects.wake_codex(addr, text)
                 wake_outcome = "queue-accepted" if ok else "wake-failed"
                 if ok:
@@ -485,6 +486,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     paths = {"inbox": args.inbox_dir, "state": args.state_dir, "config": args.config}
+    try:
+        root = canonical_bus_root(paths["inbox"], cfg)
+        if not args.retry or _WAKE_UUID_RE.fullmatch(args.retry):
+            validate_notify_state(root, paths["state"])
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.retry:
         if args.status or args.dry_run:
             ap.error("--retry cannot be combined with --status or --dry-run")
@@ -506,7 +513,8 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("no stopped notification matches this ID")
             del state["failures"][args.retry]
             _atomic_write(path, json.dumps(state, sort_keys=True) + "\n")
-            mark_notify_wake_rearmed(_bus_dir_for_paths(paths, cfg) / "dispatch.sqlite3", args.retry)
+            if _WAKE_UUID_RE.fullmatch(args.retry):
+                mark_notify_wake_rearmed(root / "dispatch.sqlite3", args.retry)
         finally:
             os.close(lock_fd)
         return 0

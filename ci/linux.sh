@@ -2,8 +2,18 @@
 # Linux x86-64, CPython 3.12. Build and test in a disposable environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+if [[ ${1:-} != --isolated-work ]]; then
+  exec "${PYTHON312:-python3.12}" - "$@" <<'PY'
+import subprocess, sys, tempfile
+
+with tempfile.TemporaryDirectory(prefix="fulcrum-ci-") as work:
+    result = subprocess.run(["bash", "ci/linux.sh", "--isolated-work", work, *sys.argv[1:]], timeout=1800)
+    sys.exit(result.returncode)
+PY
+fi
+work=$2
+shift 2
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_CONFIG_PARAMETERS GIT_COMMON_DIR
 export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 unset PYTHONPATH
 "${PYTHON312:-python3.12}" -m venv "$work/env"

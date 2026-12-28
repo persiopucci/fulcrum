@@ -201,20 +201,20 @@ def test_recover_signed_inbox_review_fixes(tmp_path: Path, monkeypatch) -> None:
         bad_file.write_text("{bad", encoding="utf-8")
 
         skip_cache: dict = {}
-        # 1. Transient OSError during read_text must NOT be negative-cached.
-        orig_read_text = Path.read_text
+        # 1. Transient OSError during envelope read must NOT be negative-cached.
+        orig_read = inbox_recovery.read_envelope
 
-        def flaky_read_text(self: Path, *args, **kwargs):
-            if self == bad_file:
+        def flaky_read(inbox: Path, path: Path):
+            if path == bad_file:
                 raise PermissionError("temporary EACCES")
-            return orig_read_text(self, *args, **kwargs)
+            return orig_read(inbox, path)
 
-        monkeypatch.setattr(Path, "read_text", flaky_read_text)
+        monkeypatch.setattr(inbox_recovery, "read_envelope", flaky_read)
         recover_signed_inbox(bus, disp, skip_cache=skip_cache)
         assert str(bad_file) not in skip_cache
 
         # Once readable, malformed JSON gets cached.
-        monkeypatch.setattr(Path, "read_text", orig_read_text)
+        monkeypatch.setattr(inbox_recovery, "read_envelope", orig_read)
         recover_signed_inbox(bus, disp, skip_cache=skip_cache)
         assert str(bad_file) in skip_cache
 
@@ -365,20 +365,20 @@ def test_v041_premerge_review_regressions(tmp_path: Path, monkeypatch) -> None:
 
         # 4. SAFETY_RESCAN_SECONDS forces rescan even with unchanged files.
         monkeypatch.setattr(inbox_recovery, "SAFETY_RESCAN_SECONDS", 0.0)
-        orig_read_text = Path.read_text
+        orig_read = inbox_recovery.read_envelope
         reads = 0
 
-        def count_reads(self: Path, *args, **kwargs):
+        def count_reads(inbox: Path, path: Path):
             nonlocal reads
-            if self == non_utf8:
+            if path == non_utf8:
                 reads += 1
-            return orig_read_text(self, *args, **kwargs)
+            return orig_read(inbox, path)
 
-        monkeypatch.setattr(Path, "read_text", count_reads)
+        monkeypatch.setattr(inbox_recovery, "read_envelope", count_reads)
         recover_signed_inbox(bus, disp, skip_cache=skip_cache)
         recover_signed_inbox(bus, disp, skip_cache=skip_cache)
         assert reads >= 2
-        monkeypatch.setattr(Path, "read_text", orig_read_text)
+        monkeypatch.setattr(inbox_recovery, "read_envelope", orig_read)
 
         # 5. WakeQueue._box_fingerprint returns fixed-size SHA-256 digest and enforces cache cap.
         wq = WakeQueue(bus, dispatch=lambda *_: "forwarded")

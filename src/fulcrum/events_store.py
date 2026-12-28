@@ -170,14 +170,15 @@ def apply_individual_results(
     with Tx(conn, lock):
         for row, result in items:
             outcome = result.outcome
-            attempts = int(row["attempts"]) + 1
+            attempts = int(row["attempts"])
+            lease = (row["id"], row["lease_owner"], row["ownership_version"])
             backoff = base_backoff_s * (2 ** min(attempts - 1, 5))
             if outcome == "accepted":
                 conn.execute(
                     "UPDATE dispatches SET state = 'adapter_accepted', outcome_reason = '', "
                     "accepted_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts, result.batch_ms, result.network_ms, row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts, result.batch_ms, result.network_ms, *lease),
                 )
             elif outcome == "native_started":
                 started = result.native_started_at if result.native_started_at is not None else ts
@@ -185,8 +186,8 @@ def apply_individual_results(
                     "UPDATE dispatches SET state = 'native_started', outcome_reason = '', "
                     "accepted_at = COALESCE(accepted_at, ?), native_started_at = ?, "
                     "batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts, started, result.batch_ms, result.network_ms, row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts, started, result.batch_ms, result.network_ms, *lease),
                 )
             elif outcome == "pre_send_failed":
                 retry_at = (ts + backoff) if attempts < max_attempts else None
@@ -194,22 +195,22 @@ def apply_individual_results(
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
                     "next_retry_at = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (final_reason, retry_at, result.reason[:200], *lease),
                 )
             elif outcome == "ambiguous_outcome":
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
                     "next_retry_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], *lease),
                 )
             elif outcome == "refused":
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = 'refused', "
                     "next_retry_at = NULL, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (result.reason[:200], *lease),
                 )
             else:
                 retry_at = (ts + backoff) if attempts < max_attempts else None
@@ -217,8 +218,8 @@ def apply_individual_results(
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
                     "next_retry_at = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (final_reason, retry_at, result.reason[:200], *lease),
                 )
 
 
@@ -402,6 +403,12 @@ def cli_events(
     """Handle `fulcrum events` read-only queries and explicit per-route mode changes."""
     target_db = Path(db_path) if db_path else (layout.state_dir / "bus-v1" / "dispatch.sqlite3")
     if cmd in ("set-mode", "revert"):
+        from fulcrum.codex_cutover import validate_canonical_bus_db
+
+        try:
+            target_db = validate_canonical_bus_db(layout.state_dir / "bus-v1", target_db)
+        except ValueError:
+            return 2
         if route not in VALID_ROUTES:
             return 2
         if cmd == "set-mode" and mode not in ROUTE_MODES:
@@ -414,8 +421,8 @@ def cli_events(
             conn.executescript(SCHEMA_SQL)
             ensure_ownership_schema(conn, lock)
             init_default_routes(conn, lock)
-            ts = time.time()
             with Tx(conn, lock):
+                ts = time.time()
                 if cmd == "set-mode":
                     assert mode is not None
                     conn.execute(
