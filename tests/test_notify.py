@@ -243,6 +243,7 @@ def _stub_local_codex_source(monkeypatch, addr: str = "codex:00000000-0000-0000-
             "durable_proof": False,
         }
 
+    monkeypatch.setenv("FULCRUM_LOCAL_HOST_ID", "caraxes-fixture")
     monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _layout: _source)
 
 
@@ -622,8 +623,9 @@ def test_first_cycle_crash_persists_initialized_and_retry_handles_lock(tmp_path:
     assert ((missing_state / "lock").stat().st_mode & 0o777) == 0o600
 
 
-def test_notify_fails_closed_for_codex_without_approved_host_source(tmp_path: Path, capsys) -> None:
-    paths, cfg, fx = _setup(tmp_path)
+def test_notify_fails_closed_for_codex_without_approved_host_source(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("FULCRUM_CODEX_POLICY", "strict")
+    paths, cfg, fx = _setup(tmp_path / "strict")
     _init(paths, cfg, fx)
     cid = "codex:00000000-0000-0000-0000-000000000001"
     _env(paths["inbox"], cid, "m-codex", age=900)
@@ -640,3 +642,14 @@ def test_notify_fails_closed_for_codex_without_approved_host_source(tmp_path: Pa
     assert result["wakes"] == {}
     assert fx.wakes == []
     assert [m["message_id"] for m in fx.posts[0]["messages"]] == ["m-grok"]
+
+    # Default transition_observe allows legacy/observe wakes for canonical UUIDs while excluding non-UUID targets.
+    monkeypatch.delenv("FULCRUM_CODEX_POLICY", raising=False)
+    t_paths, t_cfg, t_fx = _setup(tmp_path / "transition")
+    _init(t_paths, t_cfg, t_fx)
+    _env(t_paths["inbox"], cid, "m-codex-t", age=900)
+    _env(t_paths["inbox"], "codex:peer", "m-nonuuid-t", age=900)
+    t_result = notify.run_cycle(t_paths, t_cfg, t_fx, now=NOW, out=lambda _: None)
+    assert t_result["excluded_by_codex_guard"] == {"codex:peer": 1}
+    assert t_result["wakes"] == {cid: "queue-accepted"}
+    assert [addr for addr, _ in t_fx.wakes] == [cid]

@@ -42,13 +42,14 @@ _CODEX_ROUTES: frozenset[str] = frozenset({"codex_local", "codex_remote"})
 
 @dataclass(frozen=True)
 class VerifiedCodexRow:
-    """Identity and version snapshot of a Codex row validated in the current pass."""
+    """Identity, version, and wake-receipt digest snapshot of a verified Codex row."""
 
     row_id: int
     message_id: str
     recipient: str
     route: str
     ownership_version: int
+    wake_digest: str = ""
 
 
 def ensure_ownership_schema(conn: sqlite3.Connection, lock: threading.RLock) -> None:
@@ -86,18 +87,22 @@ def dispatcher_has_remote_submitter(disp: Any) -> bool:
 
 def is_codex_row_verified_for_reserve(
     row: sqlite3.Row,
-    verified_codex: dict[int, VerifiedCodexRow] | None,
+    verified_codex: dict[int, VerifiedCodexRow],
+    *,
+    expected_wake_digest: str | None = None,
 ) -> bool:
     """Verify a candidate row matches its Codex verification snapshot in this round."""
     route = str(row["route"])
-    if route not in _CODEX_ROUTES or verified_codex is None:
+    if route not in _CODEX_ROUTES:
         return True
     row_id = int(row["id"])
     snap = verified_codex.get(row_id)
     if snap is None:
         return False
+    digest_ok = expected_wake_digest is None or snap.wake_digest == expected_wake_digest
     return (
-        snap.row_id == row_id
+        digest_ok
+        and snap.row_id == row_id
         and snap.message_id == str(row["message_id"])
         and snap.recipient == str(row["recipient"])
         and snap.route == route

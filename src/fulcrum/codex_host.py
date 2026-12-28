@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from fulcrum.codex_guard import CodexTargetKind
 from fulcrum.storage import StorageLayout
+
+CodexPolicy = Literal["transition_observe", "strict"]
+VALID_CODEX_POLICIES: frozenset[str] = frozenset({"transition_observe", "strict"})
+_MAX_POLICY_BYTES = 4096
 
 CANONICAL_CODEX_ADDR_RE = re.compile(r"^codex:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 CODEX_HOST_SCHEMA = "fulcrum.codex_host_metadata.v1"
@@ -54,6 +60,47 @@ class CodexHostRecord:
     host_id: str
     local_proof: bool
     durable_proof: bool
+
+
+def resolve_codex_policy(layout: StorageLayout | None = None) -> CodexPolicy:
+    """Resolve explicit Codex classification policy (transition_observe default in v0.4.4, strict opt-in)."""
+    env_val = os.environ.get("FULCRUM_CODEX_POLICY", "").strip()
+    if env_val:
+        return env_val if env_val in VALID_CODEX_POLICIES else "strict"  # type: ignore[return-value]
+    if layout is not None:
+        cfg_path = layout.config_dir / "codex-policy.json"
+        try:
+            with cfg_path.open("rb") as fh:
+                raw = fh.read(_MAX_POLICY_BYTES + 1)
+        except FileNotFoundError:
+            return "transition_observe"
+        except OSError:
+            return "strict"
+        if len(raw) > _MAX_POLICY_BYTES:
+            return "strict"
+        try:
+            parsed = _strict_loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            return "strict"
+        if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"codex_policy"}:
+            return "strict"
+        val = parsed.get("codex_policy")
+        if isinstance(val, str) and val in VALID_CODEX_POLICIES:
+            return val  # type: ignore[return-value]
+        return "strict"
+    return "transition_observe"
+
+
+def resolve_local_host_id(layout: StorageLayout | None = None) -> str:
+    """Return trusted local host identifier from explicit env override or local hostname."""
+    _ = layout
+    env_host = os.environ.get("FULCRUM_LOCAL_HOST_ID", "").strip()
+    if env_host:
+        return env_host
+    try:
+        return socket.gethostname().strip()
+    except OSError:
+        return ""
 
 
 def resolve_approved_host_source(layout: StorageLayout) -> CodexHostSource | None:
@@ -194,13 +241,11 @@ def _evaluate_record(
         and rec.host_id == expected_local_host_id
     ):
         return "ambiguous", False
-    if (
-        expected_local_host_id
-        and rec.host_kind == "local"
-        and rec.host_id
-        and rec.host_id != expected_local_host_id
-    ):
-        return "ambiguous", False
+    if rec.host_kind == "local":
+        if not expected_local_host_id:
+            return "ambiguous", False
+        if rec.host_id and rec.host_id != expected_local_host_id:
+            return "ambiguous", False
 
     is_stale = (now - rec.observed_at_epoch) > max_age_s
     if is_stale:
@@ -367,13 +412,18 @@ def build_codex_classifier(
             return "ambiguous"
         if not math.isfinite(now):
             return "ambiguous"
+        trusted_host_id = (
+            expected_local_host_id.strip()
+            if isinstance(expected_local_host_id, str)
+            else resolve_local_host_id(layout)
+        )
         return _classify_payload(
             payload,
             address=address,
             max_bytes=bounded_max_bytes,
             max_age_s=bounded_max_age,
             approved_origins=origins,
-            expected_local_host_id=expected_local_host_id,
+            expected_local_host_id=trusted_host_id,
             now=now,
         )
 

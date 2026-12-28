@@ -7,12 +7,14 @@ import fcntl
 import os
 import signal
 import socket
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 from fulcrum.broker_events import EVENTS_WAKE_SOCKET, recover_signed_inbox
-from fulcrum.codex_host import build_codex_classifier
+from fulcrum.codex_cutover import validate_canonical_bus_db
+from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import (
     AdapterResult,
@@ -142,6 +144,11 @@ def main(argv: list[str] | None = None) -> int:
 
     bus = Bus(layout)
     db_path = Path(args.db) if args.db else (bus.root / "dispatch.sqlite3")
+    try:
+        db_path = validate_canonical_bus_db(bus.root, db_path)
+    except ValueError as exc:
+        print(f"fulcrum-events: {exc}", file=sys.stderr, flush=True)
+        return 2
     cfg_path = args.config if args.config is not None else (layout.config_dir / "notify.json")
     cfg = load_config(cfg_path)
     adapters = build_live_adapters(layout, notify_cfg=cfg)
@@ -173,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             legacy_inbox_dir=layout.inbox_dir,
             extra_wake_fd=wake_sock.fileno(),
             codex_classifier=build_codex_classifier(layout),
+            codex_policy=resolve_codex_policy(layout),
         )
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)

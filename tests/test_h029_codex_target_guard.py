@@ -119,8 +119,9 @@ def test_repro_unguarded_nonlocal_codex_hits_local_wake_queue(tmp_path: Path) ->
     wq = WakeQueue(bus, dispatch=lambda to, _s, _mid: (local_calls.append(to) or "session-unresolved"))
     res = bus.send(SENDER, DURABLE, "to durable", "corr-repro-1", ttl=3600, hop=1, broker_wake=True)
     mid = res["delivered"][DURABLE]
-    # Without a classifier guard, durable target is routed to codex_local and invokes local queue.
-    assert route_for_runtime_address(DURABLE) == "codex_local"
+    # Strict default fails closed to codex_remote; transition_observe preserves legacy codex_local routing.
+    assert route_for_runtime_address(DURABLE) == "codex_remote"
+    assert route_for_runtime_address(DURABLE, codex_policy="transition_observe") == "codex_local"
     wq.recover()
     assert local_calls == [DURABLE]
     assert wq.state()[mid]["status"] == "rejected"
@@ -704,7 +705,6 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(
         return "queue-accepted"
 
     wake_state = bus.root / "wake-dispatch.json"
-    wake_state.write_bytes(corrupt_bytes)
 
     router = Router(bus, codex_classifier=_fixture_classifier)
     router.wakes = WakeQueue(bus, dispatch=fake_local, codex_classifier=_fixture_classifier)
@@ -715,6 +715,11 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(
     try:
         disp.set_route_mode("codex_local", mode)
         disp.set_route_mode("codex_remote", mode)
+        wake_state.write_bytes(corrupt_bytes)
+        if mode == "active":
+            with pytest.raises(ValueError, match="corrupt"):
+                disp.set_route_mode("codex_local", "active")
+            assert wake_state.read_bytes() == corrupt_bytes
         out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "corrupt", "correlation": "c-d2c", "wake": True})
         mid = out["delivered"][LOCAL]
         assert out["notification"] == "inbox"

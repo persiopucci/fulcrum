@@ -140,6 +140,7 @@ def scan(
                             "wake_owner": env.get("wake_owner"),
                             "created_at": env.get("created_at"),
                             "created_epoch": created_val,
+                            "expires_at_epoch": exp_val,
                             "preview": _preview(env.get("body"), int(cfg["preview_chars"])),
                         }
                     )
@@ -190,8 +191,10 @@ def plan(
     *,
     inbox: Path | None = None,
     codex_classifier: Any = None,
+    codex_policy: str = "strict",
 ) -> dict[str, Any]:
     """Decide what to announce. Pure function of its inputs."""
+    policy = codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
     first_run = not state.get("initialized")
     notified = state["notified"]
     enrolled = enrolled_addresses(cfg, inbox=inbox)
@@ -232,20 +235,21 @@ def plan(
             if is_claimed_local(claimed_local, msg["message_id"], msg["to"]):
                 continue
             p_entry = persisted_codex.get((msg["message_id"], msg["to"]))
-            if codex_classifier is not None:
-                if msg["to"] not in codex_kind_by_to:
-                    codex_kind_by_to[msg["to"]] = classify_codex_target(msg["to"], codex_classifier=codex_classifier)
-                kind = codex_kind_by_to[msg["to"]]
-                c_route = "codex_local" if kind == "local" else "codex_remote"
-                if kind != "local" or (
-                    p_entry is not None and (p_entry[0] != c_route or p_entry[2] in FROZEN_CODEX_REASONS)
-                ):
-                    excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
-                    continue
-                resolved_route = "codex_local"
-            elif p_entry is not None and (p_entry[0] != "codex_local" or p_entry[2] in FROZEN_CODEX_REASONS):
+            if msg["to"] not in codex_kind_by_to:
+                codex_kind_by_to[msg["to"]] = classify_codex_target(msg["to"], codex_classifier=codex_classifier)
+            kind = codex_kind_by_to[msg["to"]]
+            allow_trans_unknown = (
+                kind == "unknown"
+                and policy == "transition_observe"
+                and route_modes.get("codex_local", "legacy") in ("legacy", "observe")
+            )
+            c_route = "codex_local" if (kind == "local" or allow_trans_unknown) else "codex_remote"
+            if (kind != "local" and not allow_trans_unknown) or (
+                p_entry is not None and (p_entry[0] != c_route or p_entry[2] in FROZEN_CODEX_REASONS)
+            ):
                 excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
                 continue
+            resolved_route = "codex_local"
         try:
             route = (
                 resolved_route
@@ -254,6 +258,7 @@ def plan(
                     msg["to"],
                     gemini_root=gemini_root,
                     codex_classifier=codex_classifier,
+                    codex_policy=policy,
                 )
             )
             if route_modes.get(route) == "active":

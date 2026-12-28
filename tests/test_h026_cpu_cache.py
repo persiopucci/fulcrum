@@ -190,7 +190,7 @@ def test_recover_signed_inbox_skip_cache_invalidation(tmp_path: Path) -> None:
 
 
 def test_recover_signed_inbox_review_fixes(tmp_path: Path, monkeypatch) -> None:
-    from fulcrum import broker_events
+    from fulcrum import inbox_recovery
 
     bus, disp, sender, recipient = _make_env(tmp_path)
     try:
@@ -221,7 +221,7 @@ def test_recover_signed_inbox_review_fixes(tmp_path: Path, monkeypatch) -> None:
         # 2. Hard cache-size bound enforced during insertion (not just cleared before scan).
         for idx in range(5):
             (box / f"00000000-0000-4000-8000-77777777770{idx}.json").write_text("{x", encoding="utf-8")
-        monkeypatch.setattr(broker_events, "MAX_SKIP_CACHE_ENTRIES", 3)
+        monkeypatch.setattr(inbox_recovery, "MAX_SKIP_CACHE_ENTRIES", 3)
         bounded_cache: dict = {}
         recover_signed_inbox(bus, disp, skip_cache=bounded_cache)
         assert len(bounded_cache) <= 3
@@ -238,7 +238,7 @@ def test_recover_signed_inbox_review_fixes(tmp_path: Path, monkeypatch) -> None:
         raw_env["acked"] = False
         env_path.write_text(json.dumps(raw_env), encoding="utf-8")
 
-        monkeypatch.setattr(broker_events, "MAX_SKIP_CACHE_ENTRIES", 8192)
+        monkeypatch.setattr(inbox_recovery, "MAX_SKIP_CACHE_ENTRIES", 8192)
         ack_cache: dict = {}
         assert recover_signed_inbox(bus, disp, skip_cache=ack_cache) == 0
         assert str(env_path) in ack_cache
@@ -314,7 +314,7 @@ def test_recover_signed_inbox_mtime_restored_invalidates_via_ctime(tmp_path: Pat
 
 
 def test_v041_premerge_review_regressions(tmp_path: Path, monkeypatch) -> None:
-    from fulcrum import broker_events, wake
+    from fulcrum import inbox_recovery, wake
 
     bus, disp, sender, recipient = _make_env(tmp_path)
     try:
@@ -343,13 +343,13 @@ def test_v041_premerge_review_regressions(tmp_path: Path, monkeypatch) -> None:
         raw_env["acked"] = False
         env_path.write_text(json.dumps(raw_env), encoding="utf-8")
 
-        orig_ack_fp = broker_events._ack_fingerprint
-        monkeypatch.setattr(broker_events, "_ack_fingerprint", lambda *_args: None)
+        orig_ack_fp = inbox_recovery._ack_fingerprint
+        monkeypatch.setattr(inbox_recovery, "_ack_fingerprint", lambda *_args: None)
         flaky_cache: dict = {}
         assert recover_signed_inbox(bus, disp, skip_cache=flaky_cache) == 0
         assert str(env_path) not in flaky_cache
 
-        monkeypatch.setattr(broker_events, "_ack_fingerprint", orig_ack_fp)
+        monkeypatch.setattr(inbox_recovery, "_ack_fingerprint", orig_ack_fp)
         ack_path.unlink()
         assert recover_signed_inbox(bus, disp, skip_cache=flaky_cache) == 1
 
@@ -364,7 +364,7 @@ def test_v041_premerge_review_regressions(tmp_path: Path, monkeypatch) -> None:
         assert recover_signed_inbox(bus, disp, now=now_val + 1.0, skip_cache=clock_cache) == 1
 
         # 4. SAFETY_RESCAN_SECONDS forces rescan even with unchanged files.
-        monkeypatch.setattr(broker_events, "SAFETY_RESCAN_SECONDS", 0.0)
+        monkeypatch.setattr(inbox_recovery, "SAFETY_RESCAN_SECONDS", 0.0)
         orig_read_text = Path.read_text
         reads = 0
 

@@ -1,0 +1,134 @@
+"""SQL-side dispatch metrics aggregation and empty snapshot helpers."""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+import time
+from typing import Any
+
+
+def percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    idx = max(0, min(len(sorted_vals) - 1, int((pct / 100.0) * (len(sorted_vals) - 1))))
+    return round(sorted_vals[idx], 3)
+
+
+def empty_metrics_snapshot(default_modes: dict[str, str]) -> dict[str, Any]:
+    """Return zeroed dispatch-metrics payload when no dispatch DB exists yet."""
+    return {
+        "total": 0,
+        "by_state": {},
+        "by_reason": {},
+        "backlog_count": 0,
+        "expired_in_observe": 0,
+        "expired_in_legacy": 0,
+        "unconfirmed_accepted_count": 0,
+        "max_queue_age_s": 0.0,
+        "empty_queue_ai_calls": 0,
+        "routes": default_modes,
+        "stage_latency_ms": {
+            k: {"samples": 0, "p50": None, "p95": None}
+            for k in ("persist_to_attempt", "batch", "network", "native_start", "ack")
+        },
+    }
+
+
+def query_metrics_snapshot(
+    conn: sqlite3.Connection,
+    route_modes: dict[str, str],
+    empty_queue_ai_calls: int,
+    *,
+    now: float | None = None,
+    unconfirmed_after_s: float = 120.0,
+) -> dict[str, Any]:
+    """Compute SQL-side telemetry without exposing message bodies, secrets, or tokens."""
+    ts = time.time() if now is None else float(now)
+    after_s = float(unconfirmed_after_s)
+    if not math.isfinite(ts) or not math.isfinite(after_s) or after_s < 0.0:
+        raise ValueError("now and unconfirmed_after_s must be finite with unconfirmed_after_s >= 0")
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN")
+    try:
+        return _query_metrics_snapshot_in_tx(conn, route_modes, empty_queue_ai_calls, ts, after_s)
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.execute("COMMIT")
+
+
+def _query_metrics_snapshot_in_tx(
+    conn: sqlite3.Connection,
+    route_modes: dict[str, str],
+    empty_queue_ai_calls: int,
+    ts: float,
+    after_s: float,
+) -> dict[str, Any]:
+    by_state = {r["state"]: int(r["cnt"]) for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state")}
+    by_reason = {
+        r["outcome_reason"]: int(r["cnt"])
+        for r in conn.execute("SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason")
+    }
+    backlog_count, oldest, expired_in_observe, expired_in_legacy = 0, None, 0, 0
+    for r in conn.execute(
+        "SELECT route, SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
+        "MIN(CASE WHEN expires_at_epoch > ? THEN persisted_at ELSE NULL END) AS live_oldest, "
+        "SUM(CASE WHEN expires_at_epoch <= ? THEN 1 ELSE 0 END) AS exp_cnt "
+        "FROM dispatches WHERE state IN ('persisted', 'queued') "
+        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') GROUP BY route",
+        (ts, ts, ts),
+    ):
+        backlog_count += int(r["live_cnt"] or 0)
+        if r["live_oldest"] is not None:
+            row_oldest_f = float(r["live_oldest"])
+            oldest = row_oldest_f if oldest is None else min(oldest, row_oldest_f)
+        rmode = route_modes.get(str(r["route"]), "legacy")
+        exp_cnt = int(r["exp_cnt"] or 0)
+        if rmode == "observe":
+            expired_in_observe += exp_cnt
+        elif rmode == "legacy":
+            expired_in_legacy += exp_cnt
+    unconfirmed_row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM dispatches WHERE state = 'adapter_accepted' "
+        "AND expires_at_epoch > ? AND (? - COALESCE(accepted_at, created_at_epoch)) > ?",
+        (ts, ts, after_s),
+    ).fetchone()
+    unconfirmed_accepted_count = int(unconfirmed_row["cnt"] or 0) if unconfirmed_row is not None else 0
+    max_queue_age_s = round(max(0.0, ts - oldest), 3) if oldest is not None else 0.0
+    p_to_a, batch_vals, net_vals, start_vals, ack_vals = [], [], [], [], []
+    for r in conn.execute(
+        "SELECT persisted_at, attempt_started_at, batch_ms, network_ms, native_started_at, acked_at "
+        "FROM dispatches WHERE attempt_started_at IS NOT NULL OR native_started_at IS NOT NULL OR acked_at IS NOT NULL"
+    ):
+        if r["attempt_started_at"] is not None:
+            p_to_a.append(max(0.0, (float(r["attempt_started_at"]) - float(r["persisted_at"])) * 1000.0))
+        if r["batch_ms"] is not None:
+            batch_vals.append(float(r["batch_ms"]))
+        if r["network_ms"] is not None:
+            net_vals.append(float(r["network_ms"]))
+        if r["native_started_at"] is not None:
+            start_vals.append(max(0.0, (float(r["native_started_at"]) - float(r["persisted_at"])) * 1000.0))
+        if r["acked_at"] is not None:
+            ack_vals.append(max(0.0, (float(r["acked_at"]) - float(r["persisted_at"])) * 1000.0))
+    for lst in (p_to_a, batch_vals, net_vals, start_vals, ack_vals):
+        lst.sort()
+    return {
+        "total": sum(by_state.values()),
+        "by_state": by_state,
+        "by_reason": by_reason,
+        "backlog_count": backlog_count,
+        "expired_in_observe": expired_in_observe,
+        "expired_in_legacy": expired_in_legacy,
+        "unconfirmed_accepted_count": unconfirmed_accepted_count,
+        "max_queue_age_s": max_queue_age_s,
+        "empty_queue_ai_calls": empty_queue_ai_calls,
+        "routes": route_modes,
+        "stage_latency_ms": {
+            "persist_to_attempt": {"samples": len(p_to_a), "p50": percentile(p_to_a, 50), "p95": percentile(p_to_a, 95)},
+            "batch": {"samples": len(batch_vals), "p50": percentile(batch_vals, 50), "p95": percentile(batch_vals, 95)},
+            "network": {"samples": len(net_vals), "p50": percentile(net_vals, 50), "p95": percentile(net_vals, 95)},
+            "native_start": {"samples": len(start_vals), "p50": percentile(start_vals, 50), "p95": percentile(start_vals, 95)},
+            "ack": {"samples": len(ack_vals), "p50": percentile(ack_vals, 50), "p95": percentile(ack_vals, 95)},
+        },
+    }

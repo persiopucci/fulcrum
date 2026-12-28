@@ -323,7 +323,11 @@ def test_build_codex_classifier_validation_and_timeout(tmp_path: Path) -> None:
     )(DURABLE) == "durable"
     # Stale metadata -> unknown.
     assert build_codex_classifier(
-        layout, source=lambda a, _t: _meta(a, now=now - 120.0), max_age_s=60.0, now_fn=lambda: now
+        layout,
+        source=lambda a, _t: _meta(a, now=now - 120.0),
+        expected_local_host_id="caraxes-local-1",
+        max_age_s=60.0,
+        now_fn=lambda: now,
     )(LOCAL) == "unknown"
     # Invalid / contradictory / unapproved / read_only=False / future / oversized / NaN -> ambiguous.
     bad_payloads: list[Any] = [
