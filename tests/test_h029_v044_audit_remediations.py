@@ -620,3 +620,108 @@ def test_unknown_never_unlocks_frozen_rows_and_rearm_respects_policy(
         wq_strict.rearm_locked(SENDER, mid_r)
     rearmed = wq_t.rearm_locked(SENDER, mid_r)
     assert rearmed["status"] == "retry"
+
+
+def test_clean_context_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for all 6 findings from clean-context audit 234cfe26."""
+    from fulcrum.broker_events import BrokerEventsBridge
+    from fulcrum.codex_cutover import acquire_notify_wake_reservation, finalize_notify_wake_reservation
+    from fulcrum.codex_guard import freeze_codex_conflict_db
+
+    # REPRO_A1: freeze_codex_conflict_db must NOT clobber notify:accepted rows.
+    bus_a = _setup_bus(tmp_path / "a1")
+    mid_a1 = bus_a.send(SENDER, LOCAL, "notify-acc", "c-a1", ttl=3600, hop=1, broker_wake=False)["delivered"][LOCAL]
+    db_a1 = bus_a.root / "dispatch.sqlite3"
+    now = time.time()
+    st, ok = acquire_notify_wake_reservation(
+        db_a1, message_id=mid_a1, recipient=LOCAL, route="codex_local", sender=SENDER,
+        correlation_id="c-a1", created_at_epoch=now, expires_at_epoch=now + 3600, attempts=1, now=now,
+    )
+    assert st == "reserved" and ok is True
+    finalize_notify_wake_reservation(db_a1, mid_a1, LOCAL, "queue-accepted", now=now)
+    assert freeze_codex_conflict_db(db_a1, mid_a1, LOCAL) is False
+    disp_a1 = EventDispatcher(db_a1, codex_classifier=lambda _a: "local")
+    try:
+        rec_a1 = disp_a1.get_record(mid_a1, LOCAL)
+        assert rec_a1 is not None and rec_a1["outcome_reason"] == "legacy_owned" and rec_a1["lease_owner"] == "notify:accepted"
+    finally:
+        disp_a1.close()
+
+    # REPRO_A2: on_delivery must NOT overwrite eff_reason to codex_target_ambiguous on already-accepted row.
+    bus_a2 = _setup_bus(tmp_path / "a2")
+    mid_a2 = bus_a2.send(SENDER, LOCAL, "already-acc", "c-a2", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
+    disp_a2 = EventDispatcher(bus_a2.root / "dispatch.sqlite3", codex_classifier=lambda _a: "local")
+    bridge_a2 = BrokerEventsBridge(bus_a2, codex_classifier=lambda _a: "durable", codex_policy="strict")
+    try:
+        disp_a2.persist_intent(DispatchTarget(mid_a2, LOCAL, "codex_local", "wake", SENDER, "c-a2", 1, now, now + 3600))
+        with disp_a2._tx():
+            assert disp_a2.conn is not None
+            disp_a2.conn.execute("UPDATE dispatches SET state = 'adapter_accepted' WHERE message_id = ?", (mid_a2,))
+        dec_a2 = bridge_a2.on_delivery(SENDER, LOCAL, mid_a2, "c-a2", 1, now, now + 3600, notification_policy="wake")
+        assert dec_a2 is not None and dec_a2.guard_reason == "events-handled"
+        rec_a2 = disp_a2.get_record(mid_a2, LOCAL)
+        assert rec_a2 is not None and rec_a2["state"] == "adapter_accepted" and rec_a2["outcome_reason"] == ""
+    finally:
+        bridge_a2.close()
+        disp_a2.close()
+
+    # REPRO_B: _claim_initial_signed must refuse non-local / strict-unknown when no DB row exists.
+    bus_b = _setup_bus(tmp_path / "b")
+    mid_b = bus_b.send(SENDER, DURABLE, "flip-dur", "c-b", ttl=3600, hop=1, broker_wake=False)["delivered"][DURABLE]
+    batch_b = [{"message_id": mid_b, "to": DURABLE, "type": "bus.v1", "from": SENDER, "correlation_id": "c-b", "created_epoch": now, "expires_at_epoch": now + 3600, "reminder": False}]
+    assert notify._claim_initial_signed(bus_b.root / "dispatch.sqlite3", batch_b, {"failures": {}}, now, codex_classifier=lambda _a: "durable", codex_policy="strict") == []
+    assert notify._claim_initial_signed(bus_b.root / "dispatch.sqlite3", batch_b, {"failures": {}}, now, codex_classifier=None, codex_policy="strict") == []
+
+    # REPRO_J: recover_signed_inbox tentative unknown must NOT mutate codex_remote / durable_no_submitter.
+    bus_j = _setup_bus(tmp_path / "j")
+    mid_j = bus_j.send(SENDER, DURABLE, "race-dur", "c-j", ttl=3600, hop=1, broker_wake=True)["delivered"][DURABLE]
+    disp_j = EventDispatcher(bus_j.root / "dispatch.sqlite3", codex_classifier=None, codex_policy="transition_observe")
+    disp_j2 = EventDispatcher(bus_j.root / "dispatch.sqlite3", codex_classifier=lambda _a: "durable", codex_policy="strict")
+    try:
+        orig_verify = disp_j.persist_intent_resolved
+
+        def _insert_remote_then_persist(*args: Any, **kwargs: Any) -> Any:
+            disp_j2.persist_intent(
+                DispatchTarget(mid_j, DURABLE, "codex_remote", "wake", SENDER, "c-j", 1, now, now + 3600),
+                signal=False, outcome_reason_override="durable_no_submitter",
+            )
+            return orig_verify(*args, **kwargs)
+
+        disp_j.persist_intent_resolved = _insert_remote_then_persist  # type: ignore[method-assign]
+        recover_signed_inbox(bus_j, disp_j, now=now)
+        rec_j = disp_j2.get_record(mid_j, DURABLE)
+        assert rec_j is not None and rec_j["route"] == "codex_remote" and rec_j["outcome_reason"] == "durable_no_submitter"
+    finally:
+        disp_j2.close()
+        disp_j.close()
+
+    # REPRO_H: invalid explicit codex_policy fails closed to 'strict' even when codex_classifier=None.
+    bus_h = _setup_bus(tmp_path / "h")
+    monkeypatch.delenv("FULCRUM_CODEX_POLICY", raising=False)
+    wq_h = WakeQueue(bus_h, codex_policy="strcit")
+    disp_h = EventDispatcher(bus_h.root / "dispatch.sqlite3", codex_policy="strcit")
+    bridge_h = BrokerEventsBridge(bus_h, codex_policy="strcit")
+    router_h = Router(bus_h, codex_policy="strcit")
+    try:
+        assert wq_h.codex_policy == "strict"
+        assert disp_h._codex_policy == "strict"
+        assert bridge_h.codex_policy == "strict"
+        assert router_h.codex_policy == "strict"
+    finally:
+        router_h.events.close()
+        bridge_h.close()
+        disp_h.close()
+
+    # Symlink rejection (O_NOFOLLOW) on wake-dispatch.json and codex-policy.json.
+    real_wake = tmp_path / "real-wake.json"
+    real_wake.write_text("{}", encoding="utf-8")
+    wake_sym = tmp_path / "wake-sym.json"
+    wake_sym.symlink_to(real_wake)
+    assert read_wake_dispatch_state(wake_sym) is None
+
+    bus_s = _setup_bus(tmp_path / "sym", monkeypatch)
+    real_pol = tmp_path / "real-pol.json"
+    real_pol.write_text('{"codex_policy":"transition_observe"}', encoding="utf-8")
+    bus_s.layout.config_dir.mkdir(parents=True, exist_ok=True)
+    (bus_s.layout.config_dir / "codex-policy.json").symlink_to(real_pol)
+    assert codex_host.resolve_codex_policy(bus_s.layout) == "strict"

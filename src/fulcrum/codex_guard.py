@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import threading
@@ -212,11 +213,16 @@ def _validate_wake_state_data(data: object) -> dict[str, dict[str, object]] | No
 
 
 def _read_wake_dispatch_bytes(wake_state_path: Path) -> tuple[bytes | None, dict[str, dict[str, object]] | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with wake_state_path.open("rb") as fh:
-            raw_bytes = fh.read(_MAX_WAKE_STATE_BYTES + 1)
+        fd = os.open(wake_state_path, flags)
     except FileNotFoundError:
         return b"", {}
+    except OSError:
+        return None, None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw_bytes = fh.read(_MAX_WAKE_STATE_BYTES + 1)
     except OSError:
         return None, None
     if len(raw_bytes) > _MAX_WAKE_STATE_BYTES:
@@ -302,7 +308,8 @@ def freeze_codex_conflict_conn(
             "next_retry_at = NULL, ownership_version = ownership_version + 1 "
             "WHERE message_id = ? AND recipient = ? AND event_type = 'wake' "
             "AND state IN ('persisted', 'queued') "
-            "AND lease_owner NOT IN ('legacy:inflight', 'legacy:accepted', 'legacy:uncertain') "
+            "AND lease_owner NOT IN ('legacy:inflight', 'legacy:accepted', 'legacy:uncertain', "
+            "'notify:inflight', 'notify:accepted', 'notify:uncertain') "
             "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'legacy_owned', "
             "'durable_no_submitter', 'codex_target_unknown')",
             (message_id, recipient),

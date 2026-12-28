@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -47,6 +48,20 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
+_MAX_PEERS_BYTES = 1024 * 1024
+_MAX_ENV_BYTES = 256 * 1024
+
+
+def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path.name} exceeds max bytes")
+    return data
+
+
 def _has_live_unread_signed_envelope(db_path: Path, message_id: str, recipient: str, ts: float) -> bool:
     """Return True iff a live, unread, verified signed bus.v1 wake envelope exists for this row."""
     from fulcrum.bus import InvalidSignature, verify_delivery
@@ -59,14 +74,12 @@ def _has_live_unread_signed_envelope(db_path: Path, message_id: str, recipient: 
     if ack_path.is_symlink() or ack_path.is_file():
         return False
     env_path = bus_root.parent / "inbox" / rt / sid / f"{message_id}.json"
-    if env_path.is_symlink() or not env_path.is_file():
-        return False
     peers_path = bus_root / "peers.json"
     try:
-        peers = json.loads(peers_path.read_text(encoding="utf-8"))
+        peers = json.loads(_read_bounded_regular(peers_path, _MAX_PEERS_BYTES).decode("utf-8"))
         if not isinstance(peers, dict) or recipient not in peers:
             return False
-        raw = json.loads(env_path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_bounded_regular(env_path, _MAX_ENV_BYTES).decode("utf-8"))
         frame = verify_delivery(raw, recipient, message_id, peers)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, InvalidSignature):
         return False
@@ -158,6 +171,12 @@ def acquire_notify_wake_reservation(
             mode_row = conn.execute("SELECT mode FROM routes WHERE route = ?", (route,)).fetchone()
             if mode_row is not None and str(mode_row["mode"]) == "active":
                 return "events-active", False
+            if route == "codex_local":
+                snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
+                if snap.corrupt:
+                    return "codex_target_ambiguous", False
+                if (message_id, recipient) in snap.claimed:
+                    return "events-handled", False
             row = conn.execute(
                 "SELECT id, route, state, outcome_reason, lease_owner "
                 "FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",

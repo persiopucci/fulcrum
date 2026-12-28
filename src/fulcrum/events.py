@@ -85,7 +85,11 @@ class EventDispatcher:
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
             self._codex_classifier = codex_classifier
-            self._codex_policy = codex_policy if codex_policy in ("transition_observe", "strict") else ("strict" if codex_classifier is not None else resolve_codex_policy())
+            self._codex_policy = (
+                ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+                if codex_policy is not None
+                else ("strict" if codex_classifier is not None else resolve_codex_policy())
+            )
             self._remote_submitter_ready = remote_submitter_ready
             self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
             self.max_attempts = max(1, int(max_attempts))

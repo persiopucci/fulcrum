@@ -30,12 +30,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from fulcrum.broker_events import read_route_modes_ro
 from fulcrum.codex_cutover import (
     acquire_notify_wake_reservation,
     finalize_notify_wake_reservation,
     mark_notify_wake_rearmed,
 )
-from fulcrum.codex_guard import _WAKE_UUID_RE, classify_codex_target
+from fulcrum.codex_guard import _WAKE_UUID_RE, classify_codex_target, freeze_codex_conflict_db
 from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
 from fulcrum.codex_queue import queue_notice
 from fulcrum.notify_plan import (
@@ -229,8 +230,10 @@ def _claim_initial_signed(
     now: float,
     *,
     codex_classifier: Callable[[str], str] | None = None,
+    codex_policy: str = "strict",
 ) -> list[dict[str, Any]]:
     claimed: list[dict[str, Any]] = []
+    modes = read_route_modes_ro(dispatch_db)
     for m in batch:
         mid = str(m["message_id"])
         to = str(m["to"])
@@ -241,10 +244,22 @@ def _claim_initial_signed(
         if not route:
             claimed.append(m)
             continue
+        freeze_conflict = False
+        if to.startswith("codex:"):
+            kind = classify_codex_target(to, codex_classifier=codex_classifier)
+            allow_trans_unknown = (
+                kind == "unknown"
+                and codex_policy == "transition_observe"
+                and modes.get("codex_local", "legacy") in ("legacy", "observe")
+            )
+            if kind != "local" and not allow_trans_unknown:
+                if kind in ("durable", "ambiguous"):
+                    freeze_codex_conflict_db(dispatch_db, mid, to)
+                continue
+            freeze_conflict = kind == "local"
         attempts = int(state["failures"].get(mid, {}).get("attempts", 0)) + 1
         exp = m.get("expires_at_epoch")
         exp_val = float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else (now + 604800.0)
-        freeze_conflict = to.startswith("codex:") and classify_codex_target(to, codex_classifier=codex_classifier) == "local"
         _st, ok = acquire_notify_wake_reservation(
             dispatch_db,
             message_id=mid,
@@ -361,7 +376,7 @@ def run_cycle(
             elif not cfg["webhook_url"]:
                 out(f"Grok webhook is not configured; {len(grok_msgs)} messages pending")
             else:
-                grok_msgs = _claim_initial_signed(dispatch_db, grok_msgs, state, now, codex_classifier=classifier)
+                grok_msgs = _claim_initial_signed(dispatch_db, grok_msgs, state, now, codex_classifier=classifier, codex_policy=codex_policy)
                 if grok_msgs:
                     payload = webhook_payload(grok_msgs)
                     reserve(grok_msgs)
@@ -403,7 +418,7 @@ def run_cycle(
             if runtime == "agy" or cfg["codex_wake"] == "log":
                 wake_outcome = "logged-only"
             else:
-                msgs = _claim_initial_signed(dispatch_db, msgs, state, now, codex_classifier=classifier)
+                msgs = _claim_initial_signed(dispatch_db, msgs, state, now, codex_classifier=classifier, codex_policy=codex_policy)
                 if not msgs:
                     continue
                 text = wake_text(addr, msgs)

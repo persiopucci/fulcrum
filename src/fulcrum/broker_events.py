@@ -196,7 +196,11 @@ class BrokerEventsBridge:
         self.db_path: Path = bus.root / "dispatch.sqlite3"
         self.gemini_root: Path = bus.layout.home / ".gemini"
         self.codex_classifier = codex_classifier
-        self.codex_policy = codex_policy if codex_policy in ("transition_observe", "strict") else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        self.codex_policy = (
+            ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+            if codex_policy is not None
+            else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        )
         self.remote_submitter_ready = remote_submitter_ready
         self._lock = threading.RLock()
         self._disp: EventDispatcher | None = None
@@ -352,7 +356,7 @@ class BrokerEventsBridge:
         is_tentative_unknown = (
             recipient.startswith("codex:") and decision.codex_kind == "unknown" and decision.guard_reason is None
         )
-        eff_route, _eff_state, eff_reason, _eff_lease = disp.persist_intent_resolved(
+        eff_route, eff_state, eff_reason, eff_lease = disp.persist_intent_resolved(
             target,
             event_type="wake",
             expect_reply=expect_reply,
@@ -364,11 +368,16 @@ class BrokerEventsBridge:
             outcome_reason_override=persist_guard,
             authoritative_route=(not is_tentative_unknown),
         )
-        if conflict_with_existing:
-            self.freeze_conflict(message_id, recipient)
+        is_already_active = (
+            eff_state in ("attempting", "adapter_accepted", "native_started", "acked", "replied")
+            or eff_lease in ("legacy:inflight", "legacy:accepted", "legacy:uncertain", "notify:inflight", "notify:accepted", "notify:uncertain")
+        )
+        if conflict_with_existing and self.freeze_conflict(message_id, recipient):
             eff_reason = "codex_target_ambiguous"
         if recipient.startswith("codex:") and (
-            eff_route != decision.route or eff_reason in FROZEN_CODEX_REASONS
+            eff_route != decision.route
+            or eff_reason in FROZEN_CODEX_REASONS
+            or (is_already_active and decision.guard_reason == "codex_target_ambiguous")
         ):
             if eff_reason in FROZEN_CODEX_REASONS:
                 eff_kind: CodexTargetKind = (
@@ -377,6 +386,9 @@ class BrokerEventsBridge:
                     else ("durable" if eff_reason == "durable_no_submitter" else "ambiguous")
                 )
                 eff_guard: str | None = eff_reason
+            elif is_already_active:
+                eff_kind = "local" if eff_route == "codex_local" else "durable"
+                eff_guard = "events-handled"
             elif is_tentative_unknown and eff_route != decision.route:
                 eff_kind = "unknown"
                 eff_guard = "codex_target_unknown"

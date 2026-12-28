@@ -69,11 +69,16 @@ def resolve_codex_policy(layout: StorageLayout | None = None) -> CodexPolicy:
         return env_val if env_val in VALID_CODEX_POLICIES else "strict"  # type: ignore[return-value]
     if layout is not None:
         cfg_path = layout.config_dir / "codex-policy.json"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with cfg_path.open("rb") as fh:
-                raw = fh.read(_MAX_POLICY_BYTES + 1)
+            fd = os.open(cfg_path, flags)
         except FileNotFoundError:
             return "transition_observe"
+        except OSError:
+            return "strict"
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(_MAX_POLICY_BYTES + 1)
         except OSError:
             return "strict"
         if len(raw) > _MAX_POLICY_BYTES:

@@ -196,6 +196,7 @@ def recover_signed_inbox(
                             _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
                     continue
                 guard_reason: str | None = None
+                is_tentative_unknown = False
                 if addr.startswith("codex:"):
                     if corrupt_wake:
                         route = "codex_remote"
@@ -206,6 +207,7 @@ def recover_signed_inbox(
                         kind = codex_kind_by_addr[addr]
                         if kind == "unknown" and effective_policy == "transition_observe" and route_modes.get("codex_local", "legacy") in ("legacy", "observe"):
                             route = "codex_local"
+                            is_tentative_unknown = True
                             if (mid, addr) in claimed_local:
                                 guard_reason = "legacy_owned"
                         else:
@@ -238,7 +240,7 @@ def recover_signed_inbox(
                     created_at_epoch=float(frame["created_at_epoch"]),
                     expires_at_epoch=float(frame["expires_at_epoch"]),
                 )
-                disp.persist_intent(
+                disp.persist_intent_resolved(
                     target,
                     expect_reply=(not is_reply) and (policy == "wake"),
                     is_receipt=(policy != "wake"),
@@ -246,6 +248,7 @@ def recover_signed_inbox(
                     signal=(guard_reason is None),
                     now=ts,
                     outcome_reason_override=guard_reason,
+                    authoritative_route=(not is_tentative_unknown),
                 )
                 if skip_cache is not None:
                     skip_cache.pop(env_path_str, None)

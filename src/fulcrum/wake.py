@@ -120,7 +120,11 @@ class WakeQueue:
         self.bus = bus
         self.dispatch = dispatch or self.dispatch_notice
         self.codex_classifier = codex_classifier
-        self.codex_policy = codex_policy if codex_policy in ("transition_observe", "strict") else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        self.codex_policy = (
+            ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+            if codex_policy is not None
+            else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        )
         self.codex_slot = threading.Lock()
         self.path = bus.root / "wake-dispatch.json"
         self.active = set()
