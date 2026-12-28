@@ -272,6 +272,8 @@ def _claim_initial_signed(
             attempts=attempts,
             now=now,
             should_freeze_route_conflict=freeze_conflict,
+            codex_classifier=codex_classifier if to.startswith("codex:") else None,
+            codex_policy=codex_policy if to.startswith("codex:") else None,
         )
         if ok:
             claimed.append(m)

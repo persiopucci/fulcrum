@@ -36,6 +36,19 @@ from fulcrum.inbox_recovery import (
 
 EVENTS_WAKE_SOCKET = "events-wake.sock"
 TRIAGE_FEED_SOCKET = "triage-feed.sock"
+_PROTECTED_STATES: frozenset[str] = frozenset({"attempting", "adapter_accepted", "native_started", "acked", "replied"})
+_PROTECTED_LEASES: frozenset[str] = frozenset({
+    "legacy:inflight", "legacy:accepted", "legacy:uncertain",
+    "notify:inflight", "notify:accepted", "notify:uncertain",
+})
+_SETTLED_REASONS: frozenset[str] = frozenset({
+    "refused", "max_attempts", "uncertain", "uncertain_exhausted",
+    "suppressed_silent", "max_hops", "expired", "revoked",
+})
+
+
+def _is_settled_or_active(state: str, reason: str, lease: str) -> bool:
+    return state in _PROTECTED_STATES or lease in _PROTECTED_LEASES or reason in _SETTLED_REASONS
 
 __all__ = [
     "CODEX_GUARD_REASONS",
@@ -254,7 +267,25 @@ class BrokerEventsBridge:
                 codex_policy=self.codex_policy,
             )
             if should_freeze:
-                self.freeze_conflict(message_id, target)
+                if not self.freeze_conflict(message_id, target):
+                    fresh = persisted_codex_routes_ro(self.db_path, [message_id]).get((message_id, target))
+                    if fresh is not None and fresh[2] not in FROZEN_CODEX_REASONS and (
+                        handled or fresh[1] in _PROTECTED_STATES or fresh[2] in _SETTLED_REASONS
+                    ):
+                        return DeliveryDecision(
+                            message_id, target, fresh[0], modes.get(fresh[0], "legacy"),
+                            "local" if fresh[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                        )
+            elif (
+                persisted is not None
+                and persisted[2] not in FROZEN_CODEX_REASONS
+                and decision.guard_reason == "codex_target_ambiguous"
+                and (handled or persisted[1] in _PROTECTED_STATES or persisted[2] in _SETTLED_REASONS)
+            ):
+                return DeliveryDecision(
+                    message_id, target, persisted[0], modes.get(persisted[0], "legacy"),
+                    "local" if persisted[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                )
             if decision.guard_reason is None and decision.mode != "active" and handled:
                 return DeliveryDecision(message_id, target, decision.route, decision.mode, decision.codex_kind, "events-handled")
             return decision
@@ -368,12 +399,17 @@ class BrokerEventsBridge:
             outcome_reason_override=persist_guard,
             authoritative_route=(not is_tentative_unknown),
         )
-        is_already_active = (
-            eff_state in ("attempting", "adapter_accepted", "native_started", "acked", "replied")
-            or eff_lease in ("legacy:inflight", "legacy:accepted", "legacy:uncertain", "notify:inflight", "notify:accepted", "notify:uncertain")
-        )
-        if conflict_with_existing and self.freeze_conflict(message_id, recipient):
-            eff_reason = "codex_target_ambiguous"
+        if conflict_with_existing:
+            if self.freeze_conflict(message_id, recipient):
+                eff_reason = "codex_target_ambiguous"
+            else:
+                cur_rec = disp.get_record(message_id, recipient)
+                if cur_rec is not None:
+                    eff_route = str(cur_rec["route"])
+                    eff_state = str(cur_rec["state"])
+                    eff_reason = str(cur_rec["outcome_reason"])
+                    eff_lease = str(cur_rec["lease_owner"])
+        is_already_active = _is_settled_or_active(eff_state, eff_reason, eff_lease)
         if recipient.startswith("codex:") and (
             eff_route != decision.route
             or eff_reason in FROZEN_CODEX_REASONS

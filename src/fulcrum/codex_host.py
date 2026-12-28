@@ -7,6 +7,7 @@ import math
 import os
 import re
 import socket
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -69,7 +70,7 @@ def resolve_codex_policy(layout: StorageLayout | None = None) -> CodexPolicy:
         return env_val if env_val in VALID_CODEX_POLICIES else "strict"  # type: ignore[return-value]
     if layout is not None:
         cfg_path = layout.config_dir / "codex-policy.json"
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(cfg_path, flags)
         except FileNotFoundError:
@@ -77,10 +78,16 @@ def resolve_codex_policy(layout: StorageLayout | None = None) -> CodexPolicy:
         except OSError:
             return "strict"
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return "strict"
             with os.fdopen(fd, "rb") as fh:
+                fd = -1
                 raw = fh.read(_MAX_POLICY_BYTES + 1)
         except OSError:
             return "strict"
+        finally:
+            if fd >= 0:
+                os.close(fd)
         if len(raw) > _MAX_POLICY_BYTES:
             return "strict"
         try:

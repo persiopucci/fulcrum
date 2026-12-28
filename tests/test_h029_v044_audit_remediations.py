@@ -725,3 +725,46 @@ def test_clean_context_audit_regressions(tmp_path: Path, monkeypatch: pytest.Mon
     bus_s.layout.config_dir.mkdir(parents=True, exist_ok=True)
     (bus_s.layout.config_dir / "codex-policy.json").symlink_to(real_pol)
     assert codex_host.resolve_codex_policy(bus_s.layout) == "strict"
+
+    # Delta audit fixes: direct acquire_notify_wake_reservation rejects codex_remote and strict-unknown on empty DB.
+    bus_d = _setup_bus(tmp_path / "delta")
+    mid_d = bus_d.send(SENDER, DURABLE, "direct-res", "c-d", ttl=3600, hop=1, broker_wake=False)["delivered"][DURABLE]
+    st_r, ok_r = acquire_notify_wake_reservation(
+        bus_d.root / "dispatch.sqlite3", message_id=mid_d, recipient=DURABLE, route="codex_remote",
+        sender=SENDER, correlation_id="c-d", created_at_epoch=now, expires_at_epoch=now + 3600, attempts=1, now=now,
+    )
+    assert st_r == "codex_target_ambiguous" and ok_r is False
+    st_u, ok_u = acquire_notify_wake_reservation(
+        bus_d.root / "dispatch.sqlite3", message_id=mid_d, recipient=DURABLE, route="codex_local",
+        sender=SENDER, correlation_id="c-d", created_at_epoch=now, expires_at_epoch=now + 3600, attempts=1, now=now,
+        codex_classifier=None, codex_policy="strict",
+    )
+    assert st_u == "codex_target_unknown" and ok_u is False
+
+    # Delta audit fixes: settled row (refused) and resolve_wake_decision preserve events-handled when freeze returns False.
+    bus_sr = _setup_bus(tmp_path / "settled")
+    mid_sr = bus_sr.send(SENDER, LOCAL, "refused-row", "c-sr", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
+    disp_sr = EventDispatcher(bus_sr.root / "dispatch.sqlite3", codex_classifier=lambda _a: "local")
+    bridge_sr = BrokerEventsBridge(bus_sr, codex_classifier=lambda _a: "durable", codex_policy="strict")
+    try:
+        disp_sr.persist_intent(DispatchTarget(mid_sr, LOCAL, "codex_local", "wake", SENDER, "c-sr", 1, now, now + 3600))
+        with disp_sr._tx():
+            assert disp_sr.conn is not None
+            disp_sr.conn.execute("UPDATE dispatches SET outcome_reason = 'refused' WHERE message_id = ?", (mid_sr,))
+        dec_on = bridge_sr.on_delivery(SENDER, LOCAL, mid_sr, "c-sr", 1, now, now + 3600, notification_policy="wake")
+        assert dec_on is not None and dec_on.guard_reason == "events-handled"
+        dec_rw = bridge_sr.resolve_wake_decision(LOCAL, mid_sr)
+        assert dec_rw is not None and dec_rw.guard_reason == "events-handled"
+    finally:
+        bridge_sr.close()
+        disp_sr.close()
+
+    # Delta audit fixes: FIFO (non-regular file) must fail closed immediately without blocking (O_NONBLOCK + S_ISREG).
+    import os
+    from fulcrum.codex_cutover import _read_bounded_regular
+
+    fifo_wake = tmp_path / "wake.fifo"
+    os.mkfifo(fifo_wake)
+    assert read_wake_dispatch_state(fifo_wake) is None
+    with pytest.raises(ValueError, match="regular"):
+        _read_bounded_regular(fifo_wake, 4096)

@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
-from fulcrum.codex_guard import FROZEN_CODEX_REASONS, snapshot_wake_dispatch_state
+from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, classify_codex_target, snapshot_wake_dispatch_state
 from fulcrum.codex_ownership import ensure_ownership_schema
 from fulcrum.events_store import SCHEMA_SQL, Tx, init_default_routes, open_private_sqlite
 
@@ -53,10 +55,17 @@ _MAX_ENV_BYTES = 256 * 1024
 
 
 def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
-    with os.fdopen(fd, "rb") as fh:
-        data = fh.read(max_bytes + 1)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(data) > max_bytes:
         raise ValueError(f"{path.name} exceeds max bytes")
     return data
@@ -158,8 +167,12 @@ def acquire_notify_wake_reservation(
     attempts: int,
     now: float,
     should_freeze_route_conflict: bool = False,
+    codex_classifier: Callable[[str], str] | None = None,
+    codex_policy: str | None = None,
 ) -> tuple[str, bool]:
     """Claim persistent SQLite ownership for an initial signed bus.v1 notifier wake."""
+    if recipient.startswith("codex:") and route != "codex_local":
+        return "codex_target_ambiguous", False
     conn = open_private_sqlite(db_path)
     lock = threading.RLock()
     try:
@@ -169,14 +182,27 @@ def acquire_notify_wake_reservation(
         init_default_routes(conn, lock)
         with Tx(conn, lock):
             mode_row = conn.execute("SELECT mode FROM routes WHERE route = ?", (route,)).fetchone()
-            if mode_row is not None and str(mode_row["mode"]) == "active":
+            mode_val = str(mode_row["mode"]) if mode_row is not None else "legacy"
+            if mode_val == "active":
                 return "events-active", False
-            if route == "codex_local":
+            if recipient.startswith("codex:"):
                 snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
                 if snap.corrupt:
                     return "codex_target_ambiguous", False
                 if (message_id, recipient) in snap.claimed:
                     return "events-handled", False
+                if codex_classifier is not None or codex_policy is not None:
+                    eff_policy = (
+                        codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
+                    )
+                    kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+                    allow_trans_unknown = (
+                        kind == "unknown"
+                        and eff_policy == "transition_observe"
+                        and mode_val in ("legacy", "observe")
+                    )
+                    if kind != "local" and not allow_trans_unknown:
+                        return CODEX_GUARD_REASONS[kind], False
             row = conn.execute(
                 "SELECT id, route, state, outcome_reason, lease_owner "
                 "FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",

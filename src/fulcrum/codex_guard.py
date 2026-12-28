@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -213,7 +214,7 @@ def _validate_wake_state_data(data: object) -> dict[str, dict[str, object]] | No
 
 
 def _read_wake_dispatch_bytes(wake_state_path: Path) -> tuple[bytes | None, dict[str, dict[str, object]] | None]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(wake_state_path, flags)
     except FileNotFoundError:
@@ -221,10 +222,16 @@ def _read_wake_dispatch_bytes(wake_state_path: Path) -> tuple[bytes | None, dict
     except OSError:
         return None, None
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, None
         with os.fdopen(fd, "rb") as fh:
+            fd = -1
             raw_bytes = fh.read(_MAX_WAKE_STATE_BYTES + 1)
     except OSError:
         return None, None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw_bytes) > _MAX_WAKE_STATE_BYTES:
         return raw_bytes, None
     try:
