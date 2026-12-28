@@ -173,6 +173,11 @@ def acquire_notify_wake_reservation(
     """Claim persistent SQLite ownership for an initial signed bus.v1 notifier wake."""
     if recipient.startswith("codex:") and route != "codex_local":
         return "codex_target_ambiguous", False
+    pre_kind: str | None = None
+    eff_policy = "strict"
+    if recipient.startswith("codex:") and (codex_classifier is not None or codex_policy is not None):
+        eff_policy = codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
+        pre_kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
     conn = open_private_sqlite(db_path)
     lock = threading.RLock()
     try:
@@ -191,18 +196,14 @@ def acquire_notify_wake_reservation(
                     return "codex_target_ambiguous", False
                 if (message_id, recipient) in snap.claimed:
                     return "events-handled", False
-                if codex_classifier is not None or codex_policy is not None:
-                    eff_policy = (
-                        codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
-                    )
-                    kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+                if pre_kind is not None:
                     allow_trans_unknown = (
-                        kind == "unknown"
+                        pre_kind == "unknown"
                         and eff_policy == "transition_observe"
                         and mode_val in ("legacy", "observe")
                     )
-                    if kind != "local" and not allow_trans_unknown:
-                        return CODEX_GUARD_REASONS[kind], False
+                    if pre_kind != "local" and not allow_trans_unknown:
+                        return CODEX_GUARD_REASONS[pre_kind], False
             row = conn.execute(
                 "SELECT id, route, state, outcome_reason, lease_owner "
                 "FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",

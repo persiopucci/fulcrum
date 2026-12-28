@@ -50,6 +50,21 @@ _SETTLED_REASONS: frozenset[str] = frozenset({
 def _is_settled_or_active(state: str, reason: str, lease: str) -> bool:
     return state in _PROTECTED_STATES or lease in _PROTECTED_LEASES or reason in _SETTLED_REASONS
 
+
+def _read_wake_row_ro(db_path: Path, message_id: str, recipient: str) -> tuple[str, str, str, str] | None:
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return None
+    conn = _connect_ro(db_path)
+    try:
+        row = conn.execute(
+            "SELECT route, state, outcome_reason, lease_owner FROM dispatches "
+            "WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",
+            (message_id, recipient),
+        ).fetchone()
+        return (str(row[0]), str(row[1]), str(row[2]), str(row[3])) if row is not None else None
+    finally:
+        conn.close()
+
 __all__ = [
     "CODEX_GUARD_REASONS",
     "CodexTargetKind",
@@ -268,24 +283,30 @@ class BrokerEventsBridge:
             )
             if should_freeze:
                 if not self.freeze_conflict(message_id, target):
-                    fresh = persisted_codex_routes_ro(self.db_path, [message_id]).get((message_id, target))
-                    if fresh is not None and fresh[2] not in FROZEN_CODEX_REASONS and (
-                        handled or fresh[1] in _PROTECTED_STATES or fresh[2] in _SETTLED_REASONS
-                    ):
-                        return DeliveryDecision(
-                            message_id, target, fresh[0], modes.get(fresh[0], "legacy"),
-                            "local" if fresh[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
-                        )
-            elif (
-                persisted is not None
-                and persisted[2] not in FROZEN_CODEX_REASONS
-                and decision.guard_reason == "codex_target_ambiguous"
-                and (handled or persisted[1] in _PROTECTED_STATES or persisted[2] in _SETTLED_REASONS)
-            ):
-                return DeliveryDecision(
-                    message_id, target, persisted[0], modes.get(persisted[0], "legacy"),
-                    "local" if persisted[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
-                )
+                    fresh = _read_wake_row_ro(self.db_path, message_id, target)
+                    if fresh is not None:
+                        if fresh[2] in FROZEN_CODEX_REASONS:
+                            f_kind: CodexTargetKind = (
+                                "unknown" if fresh[2] == "codex_target_unknown"
+                                else ("durable" if fresh[2] == "durable_no_submitter" else "ambiguous")
+                            )
+                            return DeliveryDecision(
+                                message_id, target, fresh[0], modes.get(fresh[0], "legacy"), f_kind, fresh[2], self.codex_policy
+                            )
+                        if handled or _is_settled_or_active(fresh[1], fresh[2], fresh[3]):
+                            return DeliveryDecision(
+                                message_id, target, fresh[0], modes.get(fresh[0], "legacy"),
+                                "local" if fresh[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                            )
+            elif decision.guard_reason == "codex_target_ambiguous":
+                cur_row = _read_wake_row_ro(self.db_path, message_id, target)
+                if cur_row is not None and cur_row[2] not in FROZEN_CODEX_REASONS and (
+                    handled or _is_settled_or_active(cur_row[1], cur_row[2], cur_row[3])
+                ):
+                    return DeliveryDecision(
+                        message_id, target, cur_row[0], modes.get(cur_row[0], "legacy"),
+                        "local" if cur_row[0] == "codex_local" else "durable", "events-handled", self.codex_policy,
+                    )
             if decision.guard_reason is None and decision.mode != "active" and handled:
                 return DeliveryDecision(message_id, target, decision.route, decision.mode, decision.codex_kind, "events-handled")
             return decision

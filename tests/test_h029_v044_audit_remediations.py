@@ -641,10 +641,14 @@ def test_clean_context_audit_regressions(tmp_path: Path, monkeypatch: pytest.Mon
     finalize_notify_wake_reservation(db_a1, mid_a1, LOCAL, "queue-accepted", now=now)
     assert freeze_codex_conflict_db(db_a1, mid_a1, LOCAL) is False
     disp_a1 = EventDispatcher(db_a1, codex_classifier=lambda _a: "local")
+    bridge_a1 = BrokerEventsBridge(bus_a, codex_classifier=lambda _a: "durable", codex_policy="strict")
     try:
         rec_a1 = disp_a1.get_record(mid_a1, LOCAL)
         assert rec_a1 is not None and rec_a1["outcome_reason"] == "legacy_owned" and rec_a1["lease_owner"] == "notify:accepted"
+        dec_a1 = bridge_a1.resolve_wake_decision(LOCAL, mid_a1)
+        assert dec_a1 is not None and dec_a1.guard_reason == "events-handled"
     finally:
+        bridge_a1.close()
         disp_a1.close()
 
     # REPRO_A2: on_delivery must NOT overwrite eff_reason to codex_target_ambiguous on already-accepted row.
