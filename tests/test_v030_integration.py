@@ -70,6 +70,33 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
         assert len(wake_calls) == 2
 
         # 3. Switch codex_local -> 'active' via CLI: pre-cutover unacked m2 becomes legacy_owned (0 replay!).
+        # Satisfy v0.4.5 fail-closed promotion gate (strict policy, stub executable, approved local proof).
+        stub_codex = tmp_path / "stub-codex"
+        stub_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_codex.chmod(0o700)
+        monkeypatch.setenv("FULCRUM_CODEX_BIN", str(stub_codex))
+        monkeypatch.setenv("FULCRUM_CODEX_POLICY", "strict")
+        from fulcrum import codex_host
+
+        host_id = codex_host.resolve_local_host_id(bus.layout)
+        monkeypatch.setattr(
+            codex_host,
+            "resolve_approved_host_source",
+            lambda _layout: (
+                lambda addr, _t: {
+                    "schema": codex_host.CODEX_HOST_SCHEMA,
+                    "address": addr,
+                    "session_id": addr.split(":", 1)[1],
+                    "origin": "codex-host-readonly-v1",
+                    "read_only": True,
+                    "observed_at_epoch": time.time(),
+                    "host_kind": "local",
+                    "host_id": host_id,
+                    "local_proof": True,
+                    "durable_proof": False,
+                }
+            ),
+        )
         assert cli_main(["events", "set-mode", "codex_local", "active"]) == 0
         r3 = router.route(sender, {"action": "send", "to": codex, "body": "Active phase", "correlation": "c-act"})
         m3 = r3["delivered"][codex]

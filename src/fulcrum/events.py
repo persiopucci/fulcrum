@@ -16,6 +16,7 @@ from typing import Any
 from fulcrum.codex_cutover import promote_route_to_active_tx
 from fulcrum.codex_guard import WakeStateSnapshot, snapshot_wake_dispatch_state, verify_queued_codex_routes
 from fulcrum.codex_host import resolve_codex_policy
+from fulcrum.codex_readiness import summarize_dispatcher_readiness
 from fulcrum.codex_ownership import (
     VerifiedCodexRow,
     dispatcher_has_remote_submitter,
@@ -151,7 +152,7 @@ class EventDispatcher:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
 
-    def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
+    def set_route_mode(self, route: str, mode: str, *, now: float | None = None, enforce_readiness: bool = False) -> None:
         if route not in VALID_ROUTES:
             raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES:
@@ -159,13 +160,14 @@ class EventDispatcher:
         with self._tx():
             ts = time.time() if now is None else float(now)
             assert self.conn is not None
-            self.conn.execute(
-                "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
-                (route, mode, ts),
-            )
+            if enforce_readiness and mode == "active" and route in ("codex_local", "codex_remote"):
+                from fulcrum.codex_readiness import verify_route_promotion_readiness
+                ok, blockers, _rep = verify_route_promotion_readiness(StorageLayout.resolve(), route, conn=self.conn, db_path=self.db_path, adapters=self._adapters, codex_policy=self._codex_policy, now=ts)
+                if not ok:
+                    raise ValueError(f"Cannot promote {route!r} to active: {', '.join(blockers)}")
+            self.conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
             if mode == "active":
-                promote_route_to_active_tx(self.conn, route, ts, db_path=self.db_path)
+                promote_route_to_active_tx(self.conn, route, ts, db_path=self.db_path, codex_classifier=self._codex_classifier)
 
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
@@ -525,11 +527,7 @@ class EventDispatcher:
         ts = time.time() if at is None else float(at)
         with self._tx():
             assert self.conn is not None
-            cur = self.conn.execute(
-                "UPDATE dispatches SET state = 'native_started', outcome_reason = '', native_started_at = COALESCE(native_started_at, ?) "
-                "WHERE message_id = ? AND recipient = ? AND event_type = ? AND state IN ('adapter_accepted', 'attempting', 'queued')",
-                (ts, message_id, recipient, event_type),
-            )
+            cur = self.conn.execute("UPDATE dispatches SET state = 'native_started', outcome_reason = '', native_started_at = COALESCE(native_started_at, ?) WHERE message_id = ? AND recipient = ? AND event_type = ? AND state IN ('adapter_accepted', 'attempting', 'queued')", (ts, message_id, recipient, event_type))
             return cur.rowcount == 1
 
     def record_ack(self, message_id: str, recipient: str, *, event_type: str = "wake", at: float | None = None) -> bool:
@@ -548,11 +546,7 @@ class EventDispatcher:
         ts = time.time() if at is None else float(at)
         with self._tx():
             assert self.conn is not None
-            cur = self.conn.execute(
-                "UPDATE dispatches SET state = 'replied', outcome_reason = '', replied_at = COALESCE(replied_at, ?) "
-                "WHERE message_id = ? AND recipient = ? AND event_type = ? AND expect_reply = 1",
-                (ts, message_id, recipient, event_type),
-            )
+            cur = self.conn.execute("UPDATE dispatches SET state = 'replied', outcome_reason = '', replied_at = COALESCE(replied_at, ?) WHERE message_id = ? AND recipient = ? AND event_type = ? AND expect_reply = 1", (ts, message_id, recipient, event_type))
             return cur.rowcount == 1
 
     def wait_for_work(self, *, now: float | None = None) -> bool:
@@ -582,17 +576,14 @@ class EventDispatcher:
                         break
                     raise
         return True
-
     def get_record(self, message_id: str, recipient: str, event_type: str = "wake") -> dict[str, Any] | None:
         with self._lock:
             assert self.conn is not None
-            row = self.conn.execute(
-                "SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?",
-                (message_id, recipient, event_type),
-            ).fetchone()
+            row = self.conn.execute("SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?", (message_id, recipient, event_type)).fetchone()
             return dict(row) if row is not None else None
 
     def metrics_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         with self._lock:
             assert self.conn is not None
-            return query_metrics_snapshot(self.conn, self.route_modes(), self._empty_queue_ai_calls, now=now)
+            readiness = summarize_dispatcher_readiness(self._codex_policy, self._adapters, self._codex_classifier, now=now)
+            return query_metrics_snapshot(self.conn, self.route_modes(), self._empty_queue_ai_calls, now=now, codex_readiness=readiness)

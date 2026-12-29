@@ -132,7 +132,9 @@ def test_same_route_conflicting_classifications_cannot_dispatch(bus, broker_kind
 
 @pytest.mark.parametrize("stage", ["recovery", "cutover", "active", "known"])
 @pytest.mark.parametrize("delay", [1, 601])
-def test_v043_acceptance_survives_recovery_and_promotion(bus, stage, delay):
+def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage, delay):
+    from fulcrum import codex_host
+
     mid = _send(bus)
     now = time.time()
     state_file = notify.default_paths()["state"] / "state.json"
@@ -154,6 +156,30 @@ def test_v043_acceptance_survives_recovery_and_promotion(bus, stage, delay):
             recover_signed_inbox(bus, disp, now=now + delay)
             assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
         if stage != "active":
+            stub_codex = bus.layout.home / "stub-codex"
+            stub_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_codex.chmod(0o700)
+            monkeypatch.setenv("FULCRUM_CODEX_BIN", str(stub_codex))
+            monkeypatch.setenv("FULCRUM_CODEX_POLICY", "strict")
+            host_id = codex_host.resolve_local_host_id(bus.layout)
+            monkeypatch.setattr(
+                codex_host,
+                "resolve_approved_host_source",
+                lambda _layout: (
+                    lambda addr, _t: {
+                        "schema": codex_host.CODEX_HOST_SCHEMA,
+                        "address": addr,
+                        "session_id": addr.split(":", 1)[1],
+                        "origin": "codex-host-readonly-v1",
+                        "read_only": True,
+                        "observed_at_epoch": time.time(),
+                        "host_kind": "local",
+                        "host_id": host_id,
+                        "local_proof": True,
+                        "durable_proof": False,
+                    }
+                ),
+            )
             assert run_cli_events("set-mode", bus.layout, route="codex_local", mode="active") == 0
         assert disp.run_once(now=now + delay + 1) == 0 and calls == []
         assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"

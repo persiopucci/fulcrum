@@ -10,11 +10,13 @@ import socket
 import stat
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from fulcrum.codex_guard import CodexTargetKind
+from fulcrum.events_metrics import percentile
 from fulcrum.storage import StorageLayout
 
 CodexPolicy = Literal["transition_observe", "strict"]
@@ -279,23 +281,23 @@ def _classify_payload(
     approved_origins: frozenset[str],
     expected_local_host_id: str | None,
     now: float,
-) -> CodexTargetKind:
+) -> tuple[CodexTargetKind, str | None, float | None]:
     try:
         decoded = _decode_payload(payload, max_bytes=max_bytes)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
-        return "ambiguous"
+        return "ambiguous", "invalid_payload", None
     if not isinstance(decoded, Mapping):
-        return "ambiguous"
+        return "ambiguous", "invalid_payload", None
 
     raw_records: list[object]
     if "records" in decoded:
         if not (set(decoded.keys()) <= _ALLOWED_ENVELOPE_KEYS) or decoded.get("schema") != CODEX_HOST_SCHEMA:
-            return "ambiguous"
+            return "ambiguous", "invalid_payload", None
         items = decoded.get("records")
         if not isinstance(items, list):
-            return "ambiguous"
+            return "ambiguous", "invalid_payload", None
         if not items:
-            return "unknown"
+            return "unknown", None, None
         raw_records = items
     else:
         raw_records = [decoded]
@@ -309,32 +311,38 @@ def _classify_payload(
             now=now,
         )
         if rec is None:
-            return "ambiguous"
+            return "ambiguous", "invalid_payload", None
         parsed_records.append(rec)
 
     fresh_positive: set[CodexTargetKind] = set()
     fresh_host_ids_by_kind: dict[CodexTargetKind, set[str]] = {}
+    saw_stale = False
+    latest_obs: float | None = None
     for rec in parsed_records:
-        kind, _is_stale = _evaluate_record(
+        if latest_obs is None or rec.observed_at_epoch > latest_obs:
+            latest_obs = rec.observed_at_epoch
+        kind, is_stale = _evaluate_record(
             rec,
             now=now,
             max_age_s=max_age_s,
             expected_local_host_id=expected_local_host_id,
         )
+        if is_stale:
+            saw_stale = True
         if kind == "ambiguous":
-            return "ambiguous"
+            return "ambiguous", "invalid_payload", latest_obs
         if kind in ("local", "durable"):
             fresh_positive.add(kind)
             fresh_host_ids_by_kind.setdefault(kind, set()).add(rec.host_id)
 
     if len(fresh_positive) > 1:
-        return "ambiguous"
+        return "ambiguous", None, latest_obs
     if len(fresh_positive) == 1:
         chosen = next(iter(fresh_positive))
         if len(fresh_host_ids_by_kind.get(chosen, set())) > 1:
-            return "ambiguous"
-        return chosen
-    return "unknown"
+            return "ambiguous", None, latest_obs
+        return chosen, ("stale_observation" if saw_stale else None), latest_obs
+    return "unknown", ("stale_observation" if saw_stale else None), latest_obs
 
 
 _MAX_INFLIGHT_PROBES = 4
@@ -386,6 +394,86 @@ class _BoundedSourceRunner:
         return True, payload, err
 
 
+class CodexClassifierTelemetry:
+    """Thread-safe aggregate classifier telemetry without personal or session identifiers."""
+
+    def __init__(self, *, max_samples: int = 256) -> None:
+        self._lock = threading.Lock()
+        self._coverage: dict[str, int] = {"local": 0, "durable": 0, "unknown": 0, "ambiguous": 0}
+        self._failures: dict[str, int] = {
+            "no_source": 0,
+            "timeout_or_pool": 0,
+            "source_unavailable": 0,
+            "source_error": 0,
+            "invalid_payload": 0,
+            "stale_observation": 0,
+        }
+        self._latencies_ms: deque[float] = deque(maxlen=max(1, int(max_samples)))
+        self._last_observed_at_epoch: float | None = None
+
+    def record(
+        self,
+        kind: CodexTargetKind,
+        *,
+        failure: str | None = None,
+        latency_ms: float | None = None,
+        observed_at_epoch: float | None = None,
+    ) -> None:
+        with self._lock:
+            self._coverage[kind] = self._coverage.get(kind, 0) + 1
+            if failure is not None:
+                self._failures[failure] = self._failures.get(failure, 0) + 1
+            if latency_ms is not None and math.isfinite(latency_ms) and latency_ms >= 0.0:
+                self._latencies_ms.append(latency_ms)
+            if observed_at_epoch is not None and math.isfinite(observed_at_epoch) and observed_at_epoch > 0.0:
+                if self._last_observed_at_epoch is None or observed_at_epoch > self._last_observed_at_epoch:
+                    self._last_observed_at_epoch = observed_at_epoch
+
+    def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            samples = sorted(self._latencies_ms)
+            last_obs = self._last_observed_at_epoch
+            coverage = dict(self._coverage)
+            failures = dict(self._failures)
+        age_s: float | None = None
+        if last_obs is not None and math.isfinite(ts):
+            age_s = round(max(0.0, ts - last_obs), 3)
+        return {
+            "class_coverage": coverage,
+            "failures": failures,
+            "last_observation_age_s": age_s,
+            "probe_latency_ms": {
+                "samples": len(samples),
+                "p50": percentile(samples, 50),
+                "p95": percentile(samples, 95),
+            },
+        }
+
+
+class CodexClassifierFn(Protocol):
+    def __call__(self, address: str) -> CodexTargetKind: ...
+    def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: ...
+
+
+class _BoundCodexClassifier:
+    """Callable wrapper exposing aggregate telemetry_snapshot alongside classification."""
+
+    def __init__(
+        self,
+        fn: Callable[[str], CodexTargetKind],
+        telemetry: CodexClassifierTelemetry,
+    ) -> None:
+        self._fn = fn
+        self._telemetry = telemetry
+
+    def __call__(self, address: str) -> CodexTargetKind:
+        return self._fn(address)
+
+    def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        return self._telemetry.snapshot(now=now)
+
+
 def build_codex_classifier(
     layout: StorageLayout,
     *,
@@ -396,40 +484,51 @@ def build_codex_classifier(
     approved_origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS,
     expected_local_host_id: str | None = None,
     now_fn: Callable[[], float] = time.time,
-) -> Callable[[str], CodexTargetKind]:
+) -> CodexClassifierFn:
     """Build a fail-closed read-only Codex target classifier for the given StorageLayout."""
     bounded_max_bytes = max(128, min(65536, int(max_bytes)))
     bounded_max_age = max(0.0, float(max_age_s))
     origins = frozenset(approved_origins)
     runner = _BoundedSourceRunner(timeout_s)
+    telemetry = CodexClassifierTelemetry()
 
     def _classify(address: str) -> CodexTargetKind:
         if not isinstance(address, str) or not CANONICAL_CODEX_ADDR_RE.fullmatch(address):
+            telemetry.record("ambiguous", failure="invalid_payload")
             return "ambiguous"
         active_source = source if source is not None else resolve_approved_host_source(layout)
         if active_source is None:
+            telemetry.record("unknown", failure="no_source")
             return "unknown"
+        t0_ns = time.perf_counter_ns()
         completed, payload, exc = runner.call(active_source, address)
+        elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
         if not completed:
+            telemetry.record("ambiguous", failure="timeout_or_pool", latency_ms=elapsed_ms)
             return "ambiguous"
         if exc is not None:
             if isinstance(exc, CodexHostUnavailableError):
+                telemetry.record("unknown", failure="source_unavailable", latency_ms=elapsed_ms)
                 return "unknown"
+            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
             return "ambiguous"
         if payload is None:
+            telemetry.record("unknown", latency_ms=elapsed_ms)
             return "unknown"
         try:
             now = float(now_fn())
         except Exception:
+            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
             return "ambiguous"
         if not math.isfinite(now):
+            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
             return "ambiguous"
         trusted_host_id = (
             expected_local_host_id.strip()
             if isinstance(expected_local_host_id, str)
             else resolve_local_host_id(layout)
         )
-        return _classify_payload(
+        kind, failure, observed_at = _classify_payload(
             payload,
             address=address,
             max_bytes=bounded_max_bytes,
@@ -438,5 +537,7 @@ def build_codex_classifier(
             expected_local_host_id=trusted_host_id,
             now=now,
         )
+        telemetry.record(kind, failure=failure, latency_ms=elapsed_ms, observed_at_epoch=observed_at)
+        return kind
 
-    return _classify
+    return _BoundCodexClassifier(_classify, telemetry)

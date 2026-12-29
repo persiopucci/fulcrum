@@ -1,3 +1,9 @@
+# Fulcrum 0.4.5
+
+- Add privacy-safe, side-effect-free Codex readiness telemetry (`src/fulcrum/codex_readiness.py`, `CodexClassifierTelemetry` in `src/fulcrum/codex_host.py`, and `AdapterCapabilities` on all route adapters) exposed through `fulcrum events readiness`, `fulcrum events routes`, and `fulcrum events dispatch-metrics` without session UUIDs, message IDs, or DB writes (`PRAGMA query_only = ON`, `temp_store = MEMORY`).
+- Enforce fail-closed promotion checks on `fulcrum events set-mode codex_local|codex_remote active` (requiring `strict` policy, an approved host source, verified executable/callable transport readiness, healthy registry/wake state, zero probe errors, and positive local proof for `codex_local`), while freezing fresh unowned Codex rows whose classified host kind diverges during cutover as `persisted/codex_target_ambiguous`.
+- Preserve `resolve_approved_host_source(layout) -> None` and `CodexRemoteAdapter` `pull-only` behavior (`submitter=None`) with zero schema migrations or new daemons.
+
 # Fulcrum 0.4.4
 
 - Integrate fail-closed Codex host metadata classification (`fulcrum.codex_host.build_codex_classifier`) across broker, event worker, and notifier with explicit policy selection (`transition_observe` default preserving legacy/observe local wakes without labeling `unknown` as `local`, vs `strict` via `FULCRUM_CODEX_POLICY` or `codex-policy.json`).

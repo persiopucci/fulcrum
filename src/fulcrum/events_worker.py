@@ -93,14 +93,52 @@ def build_live_adapters(
         finally:
             codex_lock.release()
 
+    def _codex_local_ready() -> bool:
+        raw_bin = os.environ.get("FULCRUM_CODEX_BIN", "").strip()
+        codex_bin = Path(raw_bin or (layout.home / ".local" / "bin" / "codex")).expanduser()
+        try:
+            if not (codex_bin.is_file() and os.access(codex_bin, os.X_OK)):
+                return False
+        except OSError:
+            return False
+        sock_raw = os.environ.get("FULCRUM_CODEX_SOCKET", "").strip()
+        if os.environ.get("FULCRUM_CODEX_RESUME") == "1" and not sock_raw:
+            return False
+        if sock_raw:
+            sock_path = Path(sock_raw).expanduser()
+            try:
+                if not sock_path.is_absolute() or not sock_path.is_socket():
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _agy_cli_ready() -> bool:
+        if not cli_ep:
+            return False
+        gui_raw = os.environ.get("FULCRUM_AGY_SOCKET", "").strip()
+        try:
+            ep_path = Path(cli_ep).expanduser()
+            if not ep_path.is_absolute() or not ep_path.is_socket():
+                return False
+            if gui_raw and ep_path.resolve() == Path(gui_raw).expanduser().resolve():
+                return False
+            return True
+        except (OSError, RuntimeError):
+            return False
+
     cli_ep = os.environ.get("FULCRUM_AGY_CLI_SOCKET", "").strip() or None
     remote_ep = os.environ.get("FULCRUM_CODEX_REMOTE_ENDPOINT", "").strip() or None
     mewie_sock = Path(os.environ.get("FULCRUM_MEWIE_SOCKET", "/run/fulcrum/mewie.sock")).expanduser()
 
     return {
         "agy_gui": AgyGuiAdapter(socket_exists=_agy_socket_ready, forwarder=_agy_forward),
-        "agy_cli": AgyCliAdapter(cli_endpoint=cli_ep, sender=_agy_cli_forward if cli_ep else None),
-        "codex_local": CodexDesktopAdapter(submitter=_codex_submit),
+        "agy_cli": AgyCliAdapter(
+            cli_endpoint=cli_ep,
+            sender=_agy_cli_forward if cli_ep else None,
+            endpoint_ready=_agy_cli_ready,
+        ),
+        "codex_local": CodexDesktopAdapter(submitter=_codex_submit, transport_ready=_codex_local_ready),
         "codex_remote": CodexRemoteAdapter(authorized_endpoint=remote_ep),
         "grok": GrokWebhookAdapter.from_notify_config(cfg, secret_dir=layout.config_dir, max_batch=8),
         "muse_mewie": MewieAdapter(socket_path=mewie_sock, reader_active=None),

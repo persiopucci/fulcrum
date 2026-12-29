@@ -15,9 +15,13 @@ def percentile(sorted_vals: list[float], pct: float) -> float | None:
     return round(sorted_vals[idx], 3)
 
 
-def empty_metrics_snapshot(default_modes: dict[str, str]) -> dict[str, Any]:
+def empty_metrics_snapshot(
+    default_modes: dict[str, str],
+    *,
+    codex_readiness: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return zeroed dispatch-metrics payload when no dispatch DB exists yet."""
-    return {
+    snap: dict[str, Any] = {
         "total": 0,
         "by_state": {},
         "by_reason": {},
@@ -33,6 +37,9 @@ def empty_metrics_snapshot(default_modes: dict[str, str]) -> dict[str, Any]:
             for k in ("persist_to_attempt", "batch", "network", "native_start", "ack")
         },
     }
+    if codex_readiness is not None:
+        snap["codex_readiness"] = codex_readiness
+    return snap
 
 
 def query_metrics_snapshot(
@@ -42,6 +49,7 @@ def query_metrics_snapshot(
     *,
     now: float | None = None,
     unconfirmed_after_s: float = 120.0,
+    codex_readiness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute SQL-side telemetry without exposing message bodies, secrets, or tokens."""
     ts = time.time() if now is None else float(now)
@@ -52,7 +60,10 @@ def query_metrics_snapshot(
     if started_tx:
         conn.execute("BEGIN")
     try:
-        return _query_metrics_snapshot_in_tx(conn, route_modes, empty_queue_ai_calls, ts, after_s)
+        snap = _query_metrics_snapshot_in_tx(conn, route_modes, empty_queue_ai_calls, ts, after_s)
+        if codex_readiness is not None:
+            snap["codex_readiness"] = codex_readiness
+        return snap
     finally:
         if started_tx and conn.in_transaction:
             conn.execute("COMMIT")

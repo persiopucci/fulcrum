@@ -73,12 +73,15 @@ def promote_route_to_active_tx(
     *,
     db_path: Path,
     fresh_window_s: float = 300.0,
+    codex_classifier: Callable[[str], str] | None = None,
 ) -> int:
     """Promote route to active inside an existing BEGIN IMMEDIATE transaction.
 
     Blocks dependent routes if wake-dispatch.json is corrupt. Marks historical, expired,
-    retried, claimed, or missing-envelope pre-cutover rows legacy_owned while
-    leaving fresh unowned live signed deliveries runnable for the active worker.
+    retried, claimed, or missing-envelope pre-cutover rows legacy_owned while leaving
+    fresh unowned live signed deliveries runnable for the active worker. When a Codex
+    classifier is provided, fresh rows whose classified host kind diverges from route
+    are atomically frozen as persisted/codex_target_ambiguous.
     """
     snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
     if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
@@ -90,6 +93,7 @@ def promote_route_to_active_tx(
         (route,),
     ).fetchall()
     history = read_notify_history(db_path.parent)
+    expected_kind = "local" if route == "codex_local" else ("durable" if route == "codex_remote" else None)
     legacy_marked = 0
     for row in rows:
         row_id = int(row["id"])
@@ -105,6 +109,16 @@ def promote_route_to_active_tx(
             and verified_wake(db_path.parent, mid, recipient, ts, allow_broker=True) is not None
         )
         if is_fresh_unowned:
+            if expected_kind is not None and codex_classifier is not None:
+                kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+                if kind != expected_kind:
+                    conn.execute(
+                        "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
+                        "next_retry_at = NULL, ownership_version = ownership_version + 1 "
+                        "WHERE id = ? AND lease_owner = ''",
+                        (row_id,),
+                    )
+                    continue
             conn.execute(
                 "UPDATE dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?), "
                 "ownership_version = ownership_version + 1 WHERE id = ? AND lease_owner = ''",

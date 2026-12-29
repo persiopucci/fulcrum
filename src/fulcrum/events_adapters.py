@@ -96,6 +96,33 @@ class RouteAdapter(Protocol):
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None: ...
 
 
+@dataclass(frozen=True)
+class AdapterCapabilities:
+    """Side-effect-free readiness capabilities declared by a route adapter."""
+
+    route: str
+    authorized_submitter_ready: bool
+    pull_only: bool
+    supports_status_probe: bool
+
+
+def _safe_bool(fn: Callable[[], object]) -> bool:
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def resolve_adapter_capabilities(route: str, adapter: Any | None) -> AdapterCapabilities:
+    """Return declared capabilities for adapter, failing closed when absent."""
+    cap_fn = getattr(adapter, "capabilities", None) if adapter is not None else None
+    if callable(cap_fn):
+        res = cap_fn()
+        if isinstance(res, AdapterCapabilities):
+            return res
+    return AdapterCapabilities(route=route, authorized_submitter_ready=False, pull_only=route in ("codex_remote", "agy_cli", "muse_mewie"), supports_status_probe=False)
+
+
 class CodexDesktopAdapter:
     """Local Codex Desktop route distinguishing busy sessions from native turn starts."""
 
@@ -105,15 +132,17 @@ class CodexDesktopAdapter:
         self,
         session_probe: Callable[[str], str] | None = None,
         submitter: Callable[[DispatchTarget], AdapterResult] | None = None,
+        transport_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._session_probe = session_probe
         self._submitter = submitter
+        self._transport_ready = transport_ready
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        ready = callable(self._submitter) and (True if self._transport_ready is None else _safe_bool(self._transport_ready))
+        return AdapterCapabilities(self.route_name, ready, False, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._session_probe is not None:
             state = self._session_probe(item.recipient)
             if state == "busy":
@@ -145,11 +174,11 @@ class CodexRemoteAdapter:
         """Return True iff both an authorized endpoint and callable submitter are configured."""
         return bool(self._endpoint and callable(self._submitter))
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        ready = self.has_authorized_submitter()
+        return AdapterCapabilities(self.route_name, ready, not ready, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._endpoint or self._submitter is None:
             return AdapterResult(outcome="unavailable", reason="no_authorized_remote_endpoint")
         return self._submitter(self._endpoint, item)
@@ -171,11 +200,11 @@ class AgyGuiAdapter:
         self._socket_exists = socket_exists
         self._forwarder = forwarder
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        sock_ok = True if self._socket_exists is None else _safe_bool(self._socket_exists)
+        return AdapterCapabilities(self.route_name, bool(callable(self._forwarder) and sock_ok), False, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._socket_exists is not None and not self._socket_exists():
             return AdapterResult(outcome="pre_send_failed", reason="agy_sidecar_socket_missing")
         if self._forwarder is None:
@@ -196,15 +225,18 @@ class AgyCliAdapter:
         self,
         cli_endpoint: str | None = None,
         sender: Callable[[str, DispatchTarget], AdapterResult] | None = None,
+        endpoint_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._endpoint = cli_endpoint.strip() if cli_endpoint else ""
         self._sender = sender
+        self._endpoint_ready = endpoint_ready
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        ep_ok = True if self._endpoint_ready is None else _safe_bool(self._endpoint_ready)
+        ready = bool(self._endpoint and callable(self._sender) and ep_ok)
+        return AdapterCapabilities(self.route_name, ready, not ready, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._endpoint or self._sender is None:
             return AdapterResult(outcome="unavailable", reason="no_cli_endpoint_inbox_only")
         return self._sender(self._endpoint, item)
@@ -250,6 +282,11 @@ class GrokWebhookAdapter:
         if self._grok_names is None:
             return True
         return item.recipient.partition(":")[2] in self._grok_names
+
+    def capabilities(self) -> AdapterCapabilities:
+        tls_or_loop = callable(self._transport) or self._use_tls or self._host.lower() in ("127.0.0.1", "localhost", "::1")
+        ready = bool((self._host or callable(self._transport)) and tls_or_loop and self._secret is not None and len(self._secret) > 0)
+        return AdapterCapabilities(self.route_name, ready, False, False)
 
     @classmethod
     def from_notify_config(
@@ -489,11 +526,12 @@ class MewieAdapter:
         self._socket_path = socket_path
         self._reader_active = reader_active
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        sock_ok = _safe_bool(lambda: self._socket_path is not None and self._socket_path.is_socket())
+        reader_ok = bool(callable(self._reader_active) and _safe_bool(self._reader_active))
+        return AdapterCapabilities(self.route_name, bool(sock_ok and reader_ok), not reader_ok, callable(self._reader_active))
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._socket_path is not None and not self._socket_path.exists():
             return AdapterResult(outcome="pre_send_failed", reason="mewie_socket_absent")
         if self._reader_active is not None and self._reader_active():
@@ -510,13 +548,21 @@ def build_capabilities_matrix(
     route_modes: dict[str, str],
     simulated_proven: dict[str, bool] | None = None,
     real_proven: dict[str, bool] | None = None,
+    *,
+    adapters: dict[str, Any] | None = None,
+    codex_readiness: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return per-route capability rows keeping simulated vs real evidence separate."""
-    sim = simulated_proven or {}
-    real = real_proven or {}
+    """Return per-route capability rows keeping simulated, real, and readiness evidence separate."""
+    sim, real = simulated_proven or {}, real_proven or {}
+    r_routes = codex_readiness.get("routes", {}) if isinstance(codex_readiness, dict) else {}
+    src_ready_global = bool(codex_readiness.get("authoritative_source_ready", False)) if isinstance(codex_readiness, dict) else False
     rows: list[dict[str, Any]] = []
     for route in VALID_ROUTES:
         is_real = bool(real.get(route, False))
+        caps = resolve_adapter_capabilities(route, adapters.get(route) if adapters is not None else None)
+        r_info = r_routes.get(route, {}) if isinstance(r_routes, dict) else {}
+        is_codex = route in ("codex_local", "codex_remote")
+        blockers = list(r_info.get("promotion_blockers", [])) if isinstance(r_info, dict) else []
         rows.append(
             {
                 "route": route,
@@ -524,6 +570,12 @@ def build_capabilities_matrix(
                 "simulated_verified": bool(sim.get(route, False)),
                 "real_verified": is_real,
                 "status": "verified" if is_real else "limited",
+                "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready,
+                "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only,
+                "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe,
+                "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True,
+                "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False,
+                "promotion_blockers": blockers,
             }
         )
     return rows

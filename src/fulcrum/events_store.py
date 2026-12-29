@@ -377,9 +377,11 @@ def register_events_parser(subparsers: Any) -> None:
     """Register `fulcrum events` subcommands on the CLI root parser."""
     p_ev = subparsers.add_parser("events", help="Inspect and control v0.3.0 event-driven route dispatch.")
     ev_sub = p_ev.add_subparsers(dest="events_cmd", required=True)
-    for name in ("dispatch-metrics", "routes"):
+    for name in ("dispatch-metrics", "routes", "readiness"):
         sub_p = ev_sub.add_parser(name)
         sub_p.add_argument("--db", default=None, help="Optional dispatch SQLite DB path.")
+        if name == "readiness":
+            sub_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_set = ev_sub.add_parser("set-mode", help="Set dispatch mode for a single route.")
     p_set.add_argument("route", choices=VALID_ROUTES)
     p_set.add_argument("mode", choices=ROUTE_MODES)
@@ -425,17 +427,48 @@ def cli_events(
                 ts = time.time()
                 if cmd == "set-mode":
                     assert mode is not None
-                    conn.execute(
-                        "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
-                        (route, mode, ts),
-                    )
-                    reconciled_legacy = 0
-                    if mode == "active":
+                    if mode == "active" and route in ("codex_local", "codex_remote"):
                         from fulcrum.codex_cutover import promote_route_to_active_tx
+                        from fulcrum.codex_host import build_codex_classifier
+                        from fulcrum.codex_readiness import verify_route_promotion_readiness
 
-                        reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db)
-                    out: dict[str, Any] = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
+                        ready_ok, blockers, _rep = verify_route_promotion_readiness(
+                            layout, route, conn=conn, db_path=target_db, now=ts
+                        )
+                        if not ready_ok:
+                            out = {
+                                "ok": False,
+                                "route": route,
+                                "requested_mode": mode,
+                                "error": "promotion_blocked",
+                                "promotion_blockers": blockers,
+                            }
+                            print(json.dumps(out, indent=2, sort_keys=True))
+                            return 1
+                        conn.execute(
+                            "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+                            (route, mode, ts),
+                        )
+                        reconciled_legacy = promote_route_to_active_tx(
+                            conn,
+                            route,
+                            ts,
+                            db_path=target_db,
+                            codex_classifier=build_codex_classifier(layout, now_fn=lambda: ts),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+                            (route, mode, ts),
+                        )
+                        reconciled_legacy = 0
+                        if mode == "active":
+                            from fulcrum.codex_cutover import promote_route_to_active_tx
+
+                            reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db)
+                    out = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
                 else:
                     conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                     cur = conn.execute(
@@ -452,29 +485,42 @@ def cli_events(
         return 0
 
     default_modes = {r: "legacy" for r in VALID_ROUTES}
+    if cmd not in ("dispatch-metrics", "routes", "readiness"):
+        return 2
+    from fulcrum.codex_readiness import evaluate_codex_readiness
+    from fulcrum.events_worker import build_live_adapters
+
+    live_adapters = build_live_adapters(layout)
     if not target_db.exists() or target_db.stat().st_size == 0:
+        readiness = evaluate_codex_readiness(layout, db_path=target_db, adapters=live_adapters)
         if cmd == "dispatch-metrics":
-            print(json.dumps(empty_metrics_snapshot(default_modes), indent=2, sort_keys=True))
+            print(json.dumps(empty_metrics_snapshot(default_modes, codex_readiness=readiness), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
-            print(json.dumps(build_capabilities_matrix(default_modes), indent=2))
+            print(json.dumps(build_capabilities_matrix(default_modes, adapters=live_adapters, codex_readiness=readiness), indent=2))
             return 0
-        return 2
+        print(json.dumps(readiness, indent=2, sort_keys=True))
+        return 0
 
     conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
+        conn.execute("PRAGMA query_only = ON;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
         modes = dict(default_modes)
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
             modes[r["route"]] = r["mode"]
+        now_ts = time.time()
+        readiness = evaluate_codex_readiness(layout, conn=conn, db_path=target_db, adapters=live_adapters, now=now_ts)
         if cmd == "dispatch-metrics":
-            print(json.dumps(query_metrics_snapshot(conn, modes, 0, now=time.time()), indent=2, sort_keys=True))
+            print(json.dumps(query_metrics_snapshot(conn, modes, 0, now=now_ts, codex_readiness=readiness), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
-            print(json.dumps(build_capabilities_matrix(modes), indent=2))
+            print(json.dumps(build_capabilities_matrix(modes, adapters=live_adapters, codex_readiness=readiness), indent=2))
             return 0
+        print(json.dumps(readiness, indent=2, sort_keys=True))
+        return 0
     finally:
         conn.close()
-    return 2
