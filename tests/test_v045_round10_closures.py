@@ -289,3 +289,47 @@ def test_r9_05_db_appearing_after_enonet_never_recreates_dropped_table(
     with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as ro:
         tables = {str(r[0]) for r in ro.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
     assert dropped not in tables
+
+
+def test_r10_p3_busy_timeout_zero_verify_inode_close_and_prep_early_return(
+    env: StorageLayout, tmp_path: Path,
+) -> None:
+    """Round-11 P3 hardening: preserve busy_timeout=0, close conn on prove error, token=(False,None), dir_fd -wal reject."""
+    from fulcrum import codex_sqlite
+    bus = _make_bus(env)
+    db_path = bus.root / "dispatch.sqlite3"
+    with EventDispatcher(db_path, layout=env):
+        pass
+    st = os.lstat(db_path)
+    # P3-1: busy_timeout = 0 restored verbatim (not 50).
+    with closing(sqlite3.connect(str(db_path), isolation_level=None)) as c0:
+        c0.execute("PRAGMA busy_timeout = 0")
+        assert codex_io.prove_sqlite_conn_identity(c0, db_path, (st.st_dev, st.st_ino)) is True
+        assert int(c0.execute("PRAGMA busy_timeout").fetchone()[0]) == 0
+    # P3-2: verify_sqlite_connect_inode closes conn when prove_sqlite_conn_identity raises DatabaseError.
+    bad_db = tmp_path / "bad-p3.sqlite3"
+    bad_db.write_bytes(b"X" * 800)
+    bst = os.lstat(bad_db)
+    holder: dict[str, sqlite3.Connection] = {}
+    def _open_bad() -> sqlite3.Connection:
+        conn = sqlite3.connect(str(bad_db), isolation_level=None)
+        holder["conn"] = conn
+        return conn
+    with pytest.raises(sqlite3.DatabaseError):
+        codex_io.verify_sqlite_connect_inode((bst.st_dev, bst.st_ino), _open_bad, db_path=bad_db)
+    with pytest.raises(sqlite3.ProgrammingError):
+        holder["conn"].execute("SELECT 1")
+    # P3-4: open_private_db_prep early return (symlink) leaves token=(False, None), never None.
+    sym = tmp_path / "sym.sqlite3"
+    sym.symlink_to(db_path)
+    codex_io.open_private_db_prep(sym)
+    assert codex_io.consume_last_prep_token() == (False, None)
+    # P3-3: publish_new_sqlite_atomic rejects pre-existing -wal sidecar next to temp file via dir_fd.
+    target = bus.root / "p3-new.sqlite3"
+    def _plant_wal() -> None:
+        tmps = sorted(bus.root.glob(".dispatch-init-*.sqlite3"))
+        assert tmps
+        Path(f"{tmps[0]}-wal").write_bytes(b"")
+    with pytest.raises(codex_io.DbReadonlyAuxError):
+        codex_sqlite.publish_new_sqlite_atomic(bus.root, target, lambda c: c.execute("CREATE TABLE t(x)"), pre_link_check=_plant_wal)
+    assert not target.exists()

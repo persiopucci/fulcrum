@@ -497,6 +497,12 @@ def _unlink_if_id(bus_dfd: int, leaf: str, expected_id: tuple[int, int]) -> None
         except OSError: pass
 
 
+def _leaf_exists_at(bus_dfd: int, leaf: str) -> bool:
+    try: os.stat(leaf, dir_fd=bus_dfd, follow_symlinks=False); return True
+    except FileNotFoundError: return False
+    except OSError: return True
+
+
 def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Callable[[sqlite3.Connection], None], *, pre_link_check: Callable[[], None] | None = None) -> bool:
     """Create a fresh 0600 WAL SQLite DB, revalidate tmp inode/mode/size/nlink post-ping, and hard-link atomically (R9-03)."""
     try: bus_dfd = os.open(bus_root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
@@ -509,6 +515,10 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
             tmp_path = Path(tmp_name)
             try:
                 os.fchmod(fd, 0o600); ist = os.fstat(fd); tmp_id = (ist.st_dev, ist.st_ino)
+            except OSError:
+                try: os.unlink(tmp_path.name, dir_fd=bus_dfd)
+                except OSError: pass
+                raise
             finally: os.close(fd)
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
         try:
@@ -530,7 +540,7 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
         try:
             fst, lst, cbus = os.fstat(sync_fd), os.stat(tmp_path.name, dir_fd=bus_dfd, follow_symlinks=False), os.lstat(bus_root)
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
-        aux_exists = any(os.path.lexists(f"{tmp_path}{suf}") for suf in ("-wal", "-shm"))
+        aux_exists = any(_leaf_exists_at(bus_dfd, f"{tmp_path.name}{suf}") for suf in ("-wal", "-shm"))
         if (stat.S_ISLNK(cbus.st_mode) or not stat.S_ISDIR(cbus.st_mode) or (cbus.st_dev, cbus.st_ino) != (bus_st0.st_dev, bus_st0.st_ino)
             or stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != tmp_id or (fst.st_dev, fst.st_ino) != tmp_id
             or lst.st_nlink != 1 or fst.st_nlink != 1 or lst.st_size < 100 or fst.st_size != lst.st_size
@@ -541,7 +551,7 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
         try: pst = os.stat(target_db.name, dir_fd=bus_dfd, follow_symlinks=False)
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
-        if (pst.st_dev, pst.st_ino) != tmp_id or (pst.st_mode & 0o777) != 0o600 or pst.st_size < 100:
+        if (pst.st_dev, pst.st_ino) != tmp_id or pst.st_nlink != 2 or (pst.st_mode & 0o777) != 0o600 or pst.st_size < 100:
             _unlink_if_id(bus_dfd, target_db.name, tmp_id); raise DbReadonlyAuxError("db_init_unavailable")
         return True
     finally:

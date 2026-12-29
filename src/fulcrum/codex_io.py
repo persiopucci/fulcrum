@@ -439,7 +439,7 @@ def prove_sqlite_conn_identity(conn: sqlite3.Connection, db_path: Path, expected
             except sqlite3.Error: pass
             return False
         # Phase 2: release child lock, verify single new write lock in fdinfo AND child F_GETLK on expected_db_id.
-        sqlite3.Connection.execute(conn, f"PRAGMA busy_timeout = {max(50, orig_bt)}")
+        sqlite3.Connection.execute(conn, f"PRAGMA busy_timeout = {max(0, orig_bt)}")
         bt_modified = False
         try:
             if os.write(in_fd, b"U") != 1 or _read_bytes_poll(out_fd, 16, 1.5, until_nl=True) != b"U\n":
@@ -484,7 +484,7 @@ def prove_sqlite_conn_identity(conn: sqlite3.Connection, db_path: Path, expected
         return matched_key not in _scan_sqlite_fdinfo()[0]
     finally:
         if bt_modified:
-            try: sqlite3.Connection.execute(conn, f"PRAGMA busy_timeout = {max(50, orig_bt)}")
+            try: sqlite3.Connection.execute(conn, f"PRAGMA busy_timeout = {max(0, orig_bt)}")
             except sqlite3.Error: pass
         _shutdown_causal_helper(proc)
 
@@ -519,7 +519,12 @@ def verify_sqlite_connect_inode(
     """Connect SQLite and unconditionally require 2-phase causal lock proof (R9-01)."""
     with _OPEN_FD_LOCK:
         conn = connect_fn()
-        ok = db_path is not None and prove_sqlite_conn_identity(conn, db_path, expected_db_id)
+        try:
+            ok = db_path is not None and prove_sqlite_conn_identity(conn, db_path, expected_db_id)
+        except Exception:
+            try: conn.close()
+            except sqlite3.Error: pass
+            raise
     if not ok:
         try: conn.close()
         except sqlite3.Error: pass
@@ -529,7 +534,7 @@ def verify_sqlite_connect_inode(
 
 def open_private_db_prep(db_path: Path) -> None:
     """Ensure db_path exists with mode 0600 via dir_fd + inode-verified fchmod, recording atomic prep token (R7-05, R9-05)."""
-    _PREP_STATE.token = None
+    _PREP_STATE.token = (False, None)
     dir_fd = os.open(db_path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     try:
         try:
