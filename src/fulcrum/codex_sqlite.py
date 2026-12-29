@@ -355,16 +355,22 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
         raise
 
 
+def _is_truly_uninitialized(conn: sqlite3.Connection, existed_nonempty: bool) -> bool:
+    if existed_nonempty: return False
+    sv = conn.execute("PRAGMA schema_version").fetchone()
+    mc = conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    return sv is not None and int(sv[0]) == 0 and mc is not None and int(mc[0]) == 0
+
+
 def init_dispatcher_schema(conn: sqlite3.Connection, lock: threading.RLock, *, existed_nonempty: bool) -> bool:
-    """Create schema for new DBs, migrate intact existing DBs, and refuse recreating dropped core tables (R7-06)."""
+    """Create schema strictly for uninitialized DBs; refuse recreating dropped core tables (R7-06, R9-04, R9-05)."""
     from fulcrum.codex_ownership import ensure_ownership_schema
     from fulcrum.events_store import SCHEMA_SQL, init_default_routes
-    if existed_nonempty:
-        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
-        if not ({"routes", "dispatches", "observe_decisions"} <= tables):
-            return False
-    else:
+    if _is_truly_uninitialized(conn, existed_nonempty):
         conn.executescript(SCHEMA_SQL)
+    else:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+        if not ({"routes", "dispatches", "observe_decisions"} <= tables): return False
     ensure_ownership_schema(conn, lock)
     init_default_routes(conn, lock)
     return True
@@ -426,44 +432,23 @@ def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_table
 def apply_route_suspension_tx(
     conn: sqlite3.Connection, route: str, mode: str, ts: float, *, existed_nonempty: bool,
 ) -> int:
-    """Persist route suspension/non-active mode without recreating missing core tables on existing DBs (R8-05)."""
+    """Persist route suspension/non-active mode without recreating missing core tables (R8-05, R9-04, R9-05)."""
     from fulcrum.events_adapters import VALID_ROUTES
     from fulcrum.events_store import ensure_schema_in_tx
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
-    if existed_nonempty or tables:
-        if "routes" not in tables:
-            raise DbSchemaDataError("missing_core_table")
-        rcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(routes)").fetchall()}
-        if not (_REQUIRED_ROUTES_COLS <= rcols):
+    if not tables and _is_truly_uninitialized(conn, existed_nonempty):
+        ensure_schema_in_tx(conn); tables = {"routes", "dispatches", "observe_decisions"}
+    else:
+        if "routes" not in tables: raise DbSchemaDataError("missing_core_table")
+        if not (_REQUIRED_ROUTES_COLS <= {str(r[1]) for r in conn.execute("PRAGMA table_info(routes)").fetchall()}):
             raise DbSchemaDataError("missing_routes_col")
-    else:
-        ensure_schema_in_tx(conn)
-        tables = {"routes", "dispatches", "observe_decisions"}
-    for rname in VALID_ROUTES:
-        conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, ts))
-    conn.execute(
-        "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
-        "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
-        (route, mode, ts),
-    )
-    if mode != "legacy" or "dispatches" not in tables:
-        return 0
+    for rname in VALID_ROUTES: conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, ts))
+    conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
+    if mode != "legacy" or "dispatches" not in tables: return 0
     dcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
-    if not ({"state", "outcome_reason", "lease_owner", "next_retry_at", "route"} <= dcols):
-        return 0
-    if "ownership_version" in dcols:
-        cur = conn.execute(
-            "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', "
-            "next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'",
-            (ts, route),
-        )
-    else:
-        cur = conn.execute(
-            "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', "
-            "next_retry_at = ? WHERE route = ? AND state = 'attempting'",
-            (ts, route),
-        )
-    return cur.rowcount
+    if not ({"state", "outcome_reason", "lease_owner", "next_retry_at", "route"} <= dcols): return 0
+    ov = ", ownership_version = ownership_version + 1" if "ownership_version" in dcols else ""
+    return conn.execute(f"UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?{ov} WHERE route = ? AND state = 'attempting'", (ts, route)).rowcount
 
 
 def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
@@ -504,49 +489,70 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         raise  # pragma: no cover
 
 
+def _unlink_if_id(bus_dfd: int, leaf: str, expected_id: tuple[int, int]) -> None:
+    try: st = os.stat(leaf, dir_fd=bus_dfd, follow_symlinks=False)
+    except OSError: return
+    if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == expected_id:
+        try: os.unlink(leaf, dir_fd=bus_dfd)
+        except OSError: pass
+
+
 def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Callable[[sqlite3.Connection], None], *, pre_link_check: Callable[[], None] | None = None) -> bool:
-    """Create a fresh 0600 WAL SQLite DB in a temp file and publish via exclusive hard-link (R8-03, R8-07b)."""
+    """Create a fresh 0600 WAL SQLite DB, revalidate tmp inode/mode/size/nlink post-ping, and hard-link atomically (R9-03)."""
+    try: bus_dfd = os.open(bus_root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+    sync_fd = -1; tmp_path: Path | None = None; tmp_id: tuple[int, int] | None = None; prev_umask = os.umask(0o077)
     try:
-        fd, tmp_name = tempfile.mkstemp(prefix=".dispatch-init-", suffix=".sqlite3", dir=str(bus_root))
-        os.close(fd)
-    except OSError as exc:
-        raise DbReadonlyAuxError("db_init_unavailable") from exc
-    tmp_path, prev_umask = Path(tmp_name), os.umask(0o077)
-    try:
+        bus_st0 = os.fstat(bus_dfd)
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError as exc:
-            raise DbReadonlyAuxError("db_init_unavailable") from exc
+            fd, tmp_name = tempfile.mkstemp(prefix=".dispatch-init-", suffix=".sqlite3", dir=str(bus_root))
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600); ist = os.fstat(fd); tmp_id = (ist.st_dev, ist.st_ino)
+            finally: os.close(fd)
+        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
         try:
             conn = sqlite3.connect(str(tmp_path), timeout=5.0, isolation_level=None, check_same_thread=False)
             try:
                 conn.row_factory = sqlite3.Row
-                for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "foreign_keys=ON"):
-                    conn.execute(f"PRAGMA {p};")
-                init_conn_fn(conn)
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            finally:
-                conn.close()
-        except sqlite3.DatabaseError as exc:
-            raise_classified_sqlite_error(exc)
-            raise  # pragma: no cover
+                for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "foreign_keys=ON"): conn.execute(f"PRAGMA {p};")
+                init_conn_fn(conn); conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally: conn.close()
+        except sqlite3.DatabaseError as exc: raise_classified_sqlite_error(exc); raise  # pragma: no cover
         try:
-            with open(tmp_path, "rb") as fh:
-                os.fsync(fh.fileno())
-        except OSError as exc:
-            raise DbReadonlyAuxError("db_init_unavailable") from exc
-        if pre_link_check is not None:
-            pre_link_check()
+            sync_fd = os.open(tmp_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=bus_dfd)
+            sst = os.fstat(sync_fd)
+            if (sst.st_dev, sst.st_ino) != tmp_id: raise DbReadonlyAuxError("db_init_unavailable")
+            os.fsync(sync_fd)
+        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+        if pre_link_check is not None: pre_link_check()
         check_bounded_transactions_polled()
         try:
-            os.link(tmp_path, target_db)
-            return True
-        except FileExistsError:
-            return False
-        except OSError as exc:
-            raise DbReadonlyAuxError("db_init_unavailable") from exc
+            fst, lst, cbus = os.fstat(sync_fd), os.stat(tmp_path.name, dir_fd=bus_dfd, follow_symlinks=False), os.lstat(bus_root)
+        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+        aux_exists = any(os.path.lexists(f"{tmp_path}{suf}") for suf in ("-wal", "-shm"))
+        if (stat.S_ISLNK(cbus.st_mode) or not stat.S_ISDIR(cbus.st_mode) or (cbus.st_dev, cbus.st_ino) != (bus_st0.st_dev, bus_st0.st_ino)
+            or stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != tmp_id or (fst.st_dev, fst.st_ino) != tmp_id
+            or lst.st_nlink != 1 or fst.st_nlink != 1 or lst.st_size < 100 or fst.st_size != lst.st_size
+            or (lst.st_mode & 0o777) != 0o600 or (fst.st_mode & 0o777) != 0o600 or aux_exists):
+            raise DbReadonlyAuxError("db_init_unavailable")
+        try: os.link(tmp_path.name, target_db.name, src_dir_fd=bus_dfd, dst_dir_fd=bus_dfd)
+        except FileExistsError: return False
+        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+        try: pst = os.stat(target_db.name, dir_fd=bus_dfd, follow_symlinks=False)
+        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+        if (pst.st_dev, pst.st_ino) != tmp_id or (pst.st_mode & 0o777) != 0o600 or pst.st_size < 100:
+            _unlink_if_id(bus_dfd, target_db.name, tmp_id); raise DbReadonlyAuxError("db_init_unavailable")
+        return True
     finally:
-        os.umask(prev_umask)
-        for suffix in ("", "-wal", "-shm"):
-            try: Path(f"{tmp_path}{suffix}").unlink(missing_ok=True)
+        if sync_fd >= 0:
+            try: os.close(sync_fd)
             except OSError: pass
+        os.umask(prev_umask)
+        if tmp_path is not None and tmp_id is not None:
+            _unlink_if_id(bus_dfd, tmp_path.name, tmp_id)
+            for suf in ("-wal", "-shm"):
+                try: os.unlink(f"{tmp_path.name}{suf}", dir_fd=bus_dfd)
+                except OSError: pass
+        try: os.close(bus_dfd)
+        except OSError: pass

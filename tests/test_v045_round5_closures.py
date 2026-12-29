@@ -185,22 +185,21 @@ def test_d3_trace_delay_on_update_routes_and_tight_max_age_s(env: StorageLayout,
     exp_src = lambda addr, _t: make_host_record(addr, "local", host_id, time.time() - 59.85)  # noqa: E731
     monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _l: exp_src)
 
-    orig_open = codex_promotion.open_existing_sqlite_no_pragma
+    orig_apply_d3 = codex_promotion.apply_route_promotion_plan_tx
     trace_hits = {"n": 0}
-    def _traced_open(p: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
-        c = orig_open(p, busy_timeout_ms=busy_timeout_ms)
+    def _traced_apply(conn: sqlite3.Connection, *a: Any, **kw: Any) -> Any:
         def _trace(stmt: str) -> None:
             if stmt.startswith("UPDATE routes SET mode = 'active'"):
                 trace_hits["n"] += 1
                 time.sleep(0.24)
-        c.set_trace_callback(_trace)
-        return c
-    monkeypatch.setattr(codex_promotion, "open_existing_sqlite_no_pragma", _traced_open)
+        conn.set_trace_callback(_trace)
+        return orig_apply_d3(conn, *a, **kw)
+    monkeypatch.setattr(codex_promotion, "apply_route_promotion_plan_tx", _traced_apply)
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
     assert trace_hits["n"] == 1
     assert "stale_host_proof" in json.loads(capsys.readouterr().out)["promotion_blockers"]
     assert pulses == []
-    monkeypatch.setattr(codex_promotion, "open_existing_sqlite_no_pragma", orig_open)
+    monkeypatch.setattr(codex_promotion, "apply_route_promotion_plan_tx", orig_apply_d3)
 
     # Tight classifier max_age_s=0.5 with 0.35s proof and 240ms apply delay must abort.
     tight_src = lambda addr, _t: make_host_record(addr, "local", host_id, time.time() - 0.35)  # noqa: E731

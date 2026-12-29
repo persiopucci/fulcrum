@@ -515,7 +515,6 @@ def cli_events(
                                 reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db, wake_snap=wake_before)
                                 conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
                                 out = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
-                                enforce_private_db_mode(target_db, expected_db_id=db_id, expected_bus_id=bus_id)
                                 try: verify_non_codex_post_chmod(layout, target_db, route, db_id, bus_id, wake_before)
                                 except WakeStateCorruptError: raise
                                 except ValueError as exc: late_blocker = [str(exc)]; raise

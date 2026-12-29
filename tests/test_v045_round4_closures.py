@@ -98,7 +98,7 @@ def test_d1_vanished_db_mode_rw_and_link_collision_barrier(env: StorageLayout, m
     orig_link = os.link
     hit_collision = {"done": False}
     def _race_link(src_p: Any, dst_p: Any, *a: Any, **kw: Any) -> None:
-        if Path(dst_p) == db_path and not hit_collision["done"]:
+        if (Path(dst_p) == db_path or Path(dst_p).name == db_path.name) and not hit_collision["done"]:
             hit_collision["done"] = True
             with EventDispatcher(db_path, layout=env) as d2:
                 d2.persist_intent(DispatchTarget(mid, LOCAL, "codex_local", "wake", SENDER, "ce1", 1, time.time(), time.time() + 3600), signal=False)

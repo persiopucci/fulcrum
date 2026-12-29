@@ -123,7 +123,7 @@ def test_r8_01_concurrent_fd_spoof_rejected_all_four_combos(
             assert ro.execute("SELECT mode FROM routes WHERE route = ?", (route,)).fetchone()[0] == "legacy"
 
 
-def test_r8_02_dispatcher_and_cli_cooperative_lock_exclusion(env: StorageLayout, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_r8_02_dispatcher_and_cli_cooperative_lock_exclusion(env: StorageLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """R8-02: Dispatcher AGY acquires cooperative locks; CLI rejects dir swap to locked B."""
     bus = _make_bus(env)
     db_a = bus.root / "dispatch.sqlite3"
@@ -145,32 +145,33 @@ def test_r8_02_dispatcher_and_cli_cooperative_lock_exclusion(env: StorageLayout,
         fcntl.flock(st_fd, fcntl.LOCK_UN)
         os.close(st_fd)
 
-    # 2. _FLOCK_HELPER detects published dir swap before ACK and blocks on replacement B's lock.
+    # 2. Swap A -> B INSIDE _FLOCK_HELPER after opening A/.transaction and before flock(fd), while B/.transaction is held (R9-06).
     b_fd = os.open(dir_b / ".transaction", os.O_RDWR)
-    a_fd = os.open(bus.root / ".transaction", os.O_RDWR)
     moved_a = tmp_path / "r8-02-a-moved"
     fcntl.flock(b_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    fcntl.flock(a_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        old_line = "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)"
+        assert old_line in codex_locks._FLOCK_HELPER
+        swap_code = (
+            f"from pathlib import Path; "
+            f"not Path({str(moved_a)!r}).exists() and (Path({str(bus.root)!r}).rename(Path({str(moved_a)!r})), Path({str(dir_b)!r}).rename(Path({str(bus.root)!r})))"
+        )
+        orig_helper = codex_locks._FLOCK_HELPER
+        monkeypatch.setattr(codex_locks, "_FLOCK_HELPER", orig_helper.replace(old_line, f"{swap_code}\n            {old_line}", 1))
         with pytest.raises(codex_io.DbBusyError):
             with codex_locks.bounded_transaction(bus.root, timeout_s=0.35):
-                pytest.fail("should not acquire lock while A is locked")
-        bus.root.rename(moved_a)
-        dir_b.rename(bus.root)
-        fcntl.flock(a_fd, fcntl.LOCK_UN)
-        with pytest.raises(codex_io.DbBusyError):
-            with codex_locks.bounded_transaction(bus.root, timeout_s=0.25):
-                pytest.fail("should not acquire lock while replacement B is locked")
+                pytest.fail("should not acquire lock on swapped-away A while replacement B is locked")
+        monkeypatch.setattr(codex_locks, "_FLOCK_HELPER", orig_helper)
+        assert moved_a.exists()
         assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
         assert json.loads(capsys.readouterr().out)["error"] == "db_busy"
     finally:
         if moved_a.exists():
             shutil.rmtree(bus.root, ignore_errors=True)
             moved_a.rename(bus.root)
-        for fd in (a_fd, b_fd):
-            try: fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError: pass
-            os.close(fd)
+        try: fcntl.flock(b_fd, fcntl.LOCK_UN)
+        except OSError: pass
+        os.close(b_fd)
 
 
 def test_r8_03_sigterm_at_tx_exit_and_during_pulse(env: StorageLayout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

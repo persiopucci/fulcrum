@@ -81,18 +81,18 @@ class EventDispatcher:
         self._db_identity_valid = self._schema_valid_on_open = self._closed = False
         try:
             from fulcrum.codex_cutover import capture_sqlite_open_identities
+            from fulcrum.codex_io import consume_last_prep_token
             from fulcrum.codex_sqlite import init_dispatcher_schema
             try:
                 _st0 = os.lstat(db_path)
                 existed_nonempty = stat.S_ISREG(_st0.st_mode) and _st0.st_size > 0
-            except FileNotFoundError:
-                existed_nonempty = False
-            except OSError:
-                existed_nonempty = True
-            self._existed_nonempty = existed_nonempty
+            except FileNotFoundError: existed_nonempty = False
+            except OSError: existed_nonempty = True
             self.conn, self._db_identity, bus_id, self._db_identity_valid = capture_sqlite_open_identities(db_path, open_private_sqlite)
             self._bus_root_identity = bus_id if db_path.parent.name == "bus-v1" else None
-            self._schema_valid_on_open = init_dispatcher_schema(self.conn, self._lock, existed_nonempty=existed_nonempty)
+            _prep = consume_last_prep_token()
+            _can_init = (not existed_nonempty) and self._db_identity_valid and self._db_identity is not None and (_prep is None or (_prep[0] and self._db_identity == _prep[1]))
+            self._schema_valid_on_open = init_dispatcher_schema(self.conn, self._lock, existed_nonempty=(not _can_init))
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
             self._codex_classifier = build_codex_classifier(self._layout, source=host_source) if (codex_classifier is None and host_source is not None) else codex_classifier
@@ -137,16 +137,17 @@ class EventDispatcher:
         except OSError as exc:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK): raise
 
-    def _check_bound_identity(self) -> None:
-        if not self._db_identity_valid: raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-        if self._db_identity is None or self.db_path.parent.name != "bus-v1": return
+    def _check_bound_identity(self, *, for_active: bool = True) -> None:
+        msg = "Cannot promote route to active: non_canonical_bus_db" if for_active else "non_canonical_bus_db"
+        if not self._db_identity_valid or self._db_identity is None: raise ValueError(msg)
         from fulcrum.codex_io import stat_path_identity
-        if stat_path_identity(self.db_path) != self._db_identity or (self._bus_root_identity is not None and stat_path_identity(self.db_path.parent, is_dir=True) != self._bus_root_identity): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+        if stat_path_identity(self.db_path) != self._db_identity: raise ValueError(msg)
+        if self._bus_root_identity is not None and stat_path_identity(self.db_path.parent, is_dir=True) != self._bus_root_identity: raise ValueError(msg)
     def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
         with self._lock: self._ensure_open()
         if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES: raise ValueError(f"Invalid mode {mode!r}")
-        if mode == "active" and not self._db_identity_valid: raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+        self._check_bound_identity(for_active=(mode == "active"))
         if mode == "active" and route in ("codex_local", "codex_remote"):
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
             promote_codex_route_dispatcher(self, route, now=now); return
@@ -161,16 +162,16 @@ class EventDispatcher:
         def _apply() -> None:
             with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active"), require_locks=(mode == "active")):
                 conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
+                self._check_bound_identity(for_active=(mode == "active"))
                 if mode == "active":
                     validate_db_schema_and_types(conn, require_core_tables=True); ensure_schema_in_tx(conn)
                     wake_before = snapshot_wake_dispatch_state(bus_dir / "wake-dispatch.json") if route in WAKE_RECEIPT_ROUTES else None
-                    self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
+                    promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
                     conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
-                    try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+                    try: verify_non_codex_post_chmod(self._layout, self.db_path, route, self._db_identity, self._bus_root_identity, wake_before)
                     except DbIdentityMismatchError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
-                    verify_non_codex_post_chmod(self._layout, self.db_path, route, self._db_identity, self._bus_root_identity, wake_before)
                 else:
-                    apply_route_suspension_tx(conn, route, mode, ts, existed_nonempty=self._existed_nonempty)
+                    apply_route_suspension_tx(conn, route, mode, ts, existed_nonempty=True)
                     try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
                     except DbIdentityMismatchError as exc: raise ValueError("non_canonical_bus_db") from exc
                     if not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
@@ -190,12 +191,15 @@ class EventDispatcher:
         """Suspend new dispatches on route, reconcile attempting rows, and restore legacy mode."""
         self._ensure_open()
         if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
+        self._check_bound_identity(for_active=False)
         ts = time.time() if now is None else float(now)
-        from fulcrum.codex_context import enforce_private_db_mode, verify_private_db_mode_and_identity
+        from fulcrum.codex_context import DbIdentityMismatchError, enforce_private_db_mode, verify_private_db_mode_and_identity
         from fulcrum.codex_sqlite import apply_route_suspension_tx
         with self._tx():
-            reconciled = apply_route_suspension_tx(self._ensure_open(), route, "legacy", ts, existed_nonempty=self._existed_nonempty)
-            enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+            self._check_bound_identity(for_active=False)
+            reconciled = apply_route_suspension_tx(self._ensure_open(), route, "legacy", ts, existed_nonempty=True)
+            try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+            except DbIdentityMismatchError as exc: raise ValueError("non_canonical_bus_db") from exc
             if not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
         self.signal_wake()
         return {"reconciled_inflight": reconciled}
@@ -215,14 +219,10 @@ class EventDispatcher:
         authoritative_route: bool = True,
     ) -> tuple[str, str, str, str]:
         """Persist intent atomically and return effective (route, state, outcome_reason, lease_owner)."""
-        if not _VALID_ID_RE.fullmatch(target.message_id):
-            raise ValueError("Invalid message_id UUID")
-        if target.route not in VALID_ROUTES:
-            raise ValueError(f"Unsupported route {target.route!r}")
-        if (target.recipient not in ("broadcast", "all") and ":" not in target.recipient) or ":" not in target.sender:
-            raise ValueError("Invalid sender or recipient address")
-        if outcome_reason_override is not None and outcome_reason_override != "" and outcome_reason_override not in KNOWN_OUTCOME_REASONS:
-            raise ValueError("Unsupported outcome_reason_override")
+        if not _VALID_ID_RE.fullmatch(target.message_id): raise ValueError("Invalid message_id UUID")
+        if target.route not in VALID_ROUTES: raise ValueError(f"Unsupported route {target.route!r}")
+        if (target.recipient not in ("broadcast", "all") and ":" not in target.recipient) or ":" not in target.sender: raise ValueError("Invalid sender or recipient address")
+        if outcome_reason_override is not None and outcome_reason_override != "" and outcome_reason_override not in KNOWN_OUTCOME_REASONS: raise ValueError("Unsupported outcome_reason_override")
         ts = time.time() if now is None else float(now)
         suppress = target.recipient == target.sender or target.recipient in ("broadcast", "all") or is_receipt or is_terminal_reply
         reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else (outcome_reason_override or "")))
