@@ -71,8 +71,9 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        conn.close()
+    except BaseException:
+        try: conn.close()
+        except sqlite3.Error: pass
         raise
     return conn
 

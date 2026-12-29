@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import sqlite3
@@ -310,9 +311,14 @@ def _make_private_stage_dir() -> Path:
 
 def _make_memory_ro() -> sqlite3.Connection:
     mem = sqlite3.connect(":memory:")
-    mem.row_factory = sqlite3.Row
-    mem.execute("PRAGMA query_only = ON;")
-    return mem
+    try:
+        mem.row_factory = sqlite3.Row
+        mem.execute("PRAGMA query_only = ON;")
+        return mem
+    except BaseException:
+        try: mem.close()
+        except sqlite3.Error: pass
+        raise
 
 
 def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_SNAP_BYTES) -> Any:
@@ -486,17 +492,12 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
         return conn
     except sqlite3.DatabaseError as exc:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-        raise_classified_sqlite_error(exc)
-        raise  # pragma: no cover
+        try: conn.close()
+        except sqlite3.Error: pass
+        raise_classified_sqlite_error(exc); raise  # pragma: no cover
     except BaseException:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+        try: conn.close()
+        except sqlite3.Error: pass
         raise
 
 
@@ -512,6 +513,22 @@ def _leaf_exists_at(bus_dfd: int, leaf: str) -> bool:
     try: os.stat(leaf, dir_fd=bus_dfd, follow_symlinks=False); return True
     except FileNotFoundError: return False
     except OSError: return True
+
+
+_PROCFS_LINK_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENOSYS, errno.EACCES, errno.EPERM, errno.EXDEV})
+
+
+def _check_tmp_ready(bus_root: Path, bus_st0: os.stat_result, bus_dfd: int, sync_fd: int, leaf: str, tmp_id: tuple[int, int], exact_size: int | None = None) -> int:
+    try: fst, lst, cbus = os.fstat(sync_fd), os.stat(leaf, dir_fd=bus_dfd, follow_symlinks=False), os.lstat(bus_root)
+    except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+    aux_exists = any(_leaf_exists_at(bus_dfd, f"{leaf}{suf}") for suf in ("-wal", "-shm"))
+    if (stat.S_ISLNK(cbus.st_mode) or not stat.S_ISDIR(cbus.st_mode) or (cbus.st_dev, cbus.st_ino) != (bus_st0.st_dev, bus_st0.st_ino)
+        or stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != tmp_id or (fst.st_dev, fst.st_ino) != tmp_id
+        or lst.st_nlink != 1 or fst.st_nlink != 1 or lst.st_size < 100 or fst.st_size != lst.st_size
+        or (exact_size is not None and fst.st_size != exact_size)
+        or (lst.st_mode & 0o777) != 0o600 or (fst.st_mode & 0o777) != 0o600 or aux_exists):
+        raise DbReadonlyAuxError("db_init_unavailable")
+    return fst.st_size
 
 
 def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Callable[[sqlite3.Connection], None], *, pre_link_check: Callable[[], None] | None = None) -> bool:
@@ -548,21 +565,15 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
         if pre_link_check is not None: pre_link_check()
         check_bounded_transactions_polled()
-        try:
-            fst, lst, cbus = os.fstat(sync_fd), os.stat(tmp_path.name, dir_fd=bus_dfd, follow_symlinks=False), os.lstat(bus_root)
-        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
-        aux_exists = any(_leaf_exists_at(bus_dfd, f"{tmp_path.name}{suf}") for suf in ("-wal", "-shm"))
-        if (stat.S_ISLNK(cbus.st_mode) or not stat.S_ISDIR(cbus.st_mode) or (cbus.st_dev, cbus.st_ino) != (bus_st0.st_dev, bus_st0.st_ino)
-            or stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != tmp_id or (fst.st_dev, fst.st_ino) != tmp_id
-            or lst.st_nlink != 1 or fst.st_nlink != 1 or lst.st_size < 100 or fst.st_size != lst.st_size
-            or (lst.st_mode & 0o777) != 0o600 or (fst.st_mode & 0o777) != 0o600 or aux_exists):
-            raise DbReadonlyAuxError("db_init_unavailable")
-        try:
-            os.link(f"/proc/self/fd/{sync_fd}", target_db.name, dst_dir_fd=bus_dfd, follow_symlinks=True)
-        except FileExistsError:
-            return False
+        sz0 = _check_tmp_ready(bus_root, bus_st0, bus_dfd, sync_fd, tmp_path.name, tmp_id)
+        try: os.link(f"/proc/self/fd/{sync_fd}", target_db.name, dst_dir_fd=bus_dfd, follow_symlinks=True)
+        except FileExistsError: return False
         except OSError as exc:
-            raise DbReadonlyAuxError("db_init_unavailable") from exc
+            if exc.errno not in _PROCFS_LINK_ERRNOS: raise DbReadonlyAuxError("db_init_unavailable") from exc
+            _check_tmp_ready(bus_root, bus_st0, bus_dfd, sync_fd, tmp_path.name, tmp_id, sz0)
+            try: os.link(tmp_path.name, target_db.name, src_dir_fd=bus_dfd, dst_dir_fd=bus_dfd)
+            except FileExistsError: return False
+            except OSError as exc2: raise DbReadonlyAuxError("db_init_unavailable") from exc2
         return True
     finally:
         if sync_fd >= 0:

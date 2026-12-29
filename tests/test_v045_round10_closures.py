@@ -476,3 +476,54 @@ def test_r11_r12_atomic_proc_fd_publish_and_baseexception_conn_close(
             codex_io.verify_sqlite_connect_inode((dst.st_dev, dst.st_ino), _cap2, db_path=db_path)
         with pytest.raises(sqlite3.ProgrammingError):
             holder2["conn"].execute("SELECT 1")
+
+    # (e1) R13-01: simulated /proc/self/fd unavailability falls back via _check_tmp_ready + dir_fd link.
+    monkeypatch.setattr(sqlite3, "connect", orig_connect)
+    db_path.unlink()
+    for suf in ("-wal", "-shm"):
+        Path(f"{db_path}{suf}").unlink(missing_ok=True)
+    proc_link_hits = {"n": 0}
+    def _no_procfs_link(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith("/proc/self/fd/") and dst == db_path.name:
+            proc_link_hits["n"] += 1
+            raise FileNotFoundError(errno.ENOENT, "procfs unavailable")
+        orig_link(src, dst, *a, **kw)
+    monkeypatch.setattr(os, "link", _no_procfs_link)
+    assert cli_main(["events", "set-mode", "agy_gui", "observe", "--json"]) == 0
+    capsys.readouterr()
+    assert proc_link_hits["n"] == 1 and db_path.exists()
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as ro:
+        assert ro.execute("SELECT mode FROM routes WHERE route = 'agy_gui'").fetchone()[0] == "observe"
+    monkeypatch.setattr(os, "link", orig_link)
+
+    # (e2) R13-02: KeyboardInterrupt during PRAGMA closes conn in _make_memory_ro and codex_guard.connect_ro.
+    from fulcrum import codex_guard
+    class _FailPragmaConn:
+        def __init__(self, real: sqlite3.Connection) -> None:
+            self._real = real
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "_real":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._real, name, value)
+        def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
+            if sql.lstrip().upper().startswith("PRAGMA"):
+                raise KeyboardInterrupt("pragma interrupted")
+            return self._real.execute(sql, *a, **kw)
+        def close(self) -> None:
+            self._real.close()
+
+    holder3: dict[str, sqlite3.Connection] = {}
+    def _cap3(*a: Any, **kw: Any) -> _FailPragmaConn:
+        c = orig_connect(*a, **kw)
+        holder3["conn"] = c
+        return _FailPragmaConn(c)
+    monkeypatch.setattr(sqlite3, "connect", _cap3)
+    with pytest.raises(KeyboardInterrupt):
+        codex_sqlite.open_readonly_sqlite_no_aux(tmp_path / "absent-r14.sqlite3")
+    with pytest.raises(sqlite3.ProgrammingError):
+        holder3["conn"].execute("SELECT 1")
+    with pytest.raises(KeyboardInterrupt):
+        codex_guard.connect_ro(db_path)
+    with pytest.raises(sqlite3.ProgrammingError):
+        holder3["conn"].execute("SELECT 1")
