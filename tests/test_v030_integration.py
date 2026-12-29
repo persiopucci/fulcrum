@@ -44,7 +44,7 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
         bus.change(addr)
 
     wake_calls: list[str] = []
-    router = Router(bus)
+    router = Router(bus, codex_classifier=lambda _a: "local")
     router.wakes.dispatch = lambda target, _s, mid: (wake_calls.append(f"{target}:{mid}") or "queue-accepted")
     try:
         # 1. Default 'legacy' route + non-events peer (claude) + broadcast never crash Router.
@@ -247,7 +247,13 @@ def test_starvation_cross_corr_fifo_and_agy_cli_isolation(tmp_path: Path, monkey
             return None
 
     sock = _open_wake_dgram_socket(bus.root / "events-wake.sock")
-    disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": _Rec()}, max_inflight_per_recipient=1, extra_wake_fd=sock.fileno())
+    disp = EventDispatcher(
+        bus.root / "dispatch.sqlite3",
+        adapters={"codex_local": _Rec()},
+        max_inflight_per_recipient=1,
+        extra_wake_fd=sock.fileno(),
+        codex_classifier=lambda _a: "local",
+    )
     try:
         disp.set_route_mode("codex_local", "active", now=100.0)
         # Jammed recipient C1 with an attempting row + 300 queued rows behind it.

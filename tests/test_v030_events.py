@@ -81,7 +81,12 @@ def test_10200_synthetic_deliveries_scale_recovery_and_latency(tmp_path: Path) -
         "agy_gui": FastAdapter("agy_gui", "accepted"),
         "grok": FastAdapter("grok", "accepted"),
     }
-    disp = EventDispatcher(db_path, adapters=adapters, max_inflight_per_recipient=64)  # type: ignore[arg-type]
+    disp = EventDispatcher(
+        db_path,
+        adapters=adapters,
+        max_inflight_per_recipient=64,
+        codex_classifier=lambda _a: "local",
+    )  # type: ignore[arg-type]
     try:
         assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
         assert disp.conn is not None
@@ -135,7 +140,12 @@ def test_10200_synthetic_deliveries_scale_recovery_and_latency(tmp_path: Path) -
             )
 
         disp.close()
-        disp = EventDispatcher(db_path, adapters=adapters, max_inflight_per_recipient=64)  # type: ignore[arg-type]
+        disp = EventDispatcher(
+        db_path,
+        adapters=adapters,
+        max_inflight_per_recipient=64,
+        codex_classifier=lambda _a: "local",
+    )  # type: ignore[arg-type]
         drained = 0
         for _ in range(100):
             step = disp.run_once(max_batch=128)
@@ -170,7 +180,13 @@ def test_crash_and_exhaustion_reconcile_without_loops_or_blind_resends(tmp_path:
             return probe_state["val"]  # type: ignore[return-value]
 
     db_path = tmp_path / "dispatch.sqlite3"
-    disp = EventDispatcher(db_path, adapters={"codex_local": CrashProbeAdapter()}, max_attempts=3, base_backoff_s=0.01)
+    disp = EventDispatcher(
+        db_path,
+        adapters={"codex_local": CrashProbeAdapter()},
+        max_attempts=3,
+        base_backoff_s=0.01,
+        codex_classifier=lambda _a: "local",
+    )
     try:
         disp.set_route_mode("codex_local", "active")
         t1 = _target(1, corr="c-1", created=100.0, expires=5000.0)
@@ -234,6 +250,7 @@ def test_fifo_fairness_max_hops_revocation_observe_and_revert(tmp_path: Path) ->
         is_revoked=lambda addr: addr in revoked,
         legacy_inbox_dir=legacy_dir,
         max_hops=4,
+        codex_classifier=lambda _a: "local",
     )
     try:
         # Inotify wakes immediately on new legacy file close-write; still treated as data only.
@@ -342,7 +359,11 @@ def test_grok_microbatch_chunking_real_http_tls_and_pre_send_errors(tmp_path: Pa
         route_for_address("agy:session-1", agy_mode="invalid")
 
     # Concurrent WAL access across threads produces zero SQLite transaction errors.
-    cdisp = EventDispatcher(tmp_path / "concurrent.sqlite3", adapters={"codex_local": CodexDesktopAdapter()})
+    cdisp = EventDispatcher(
+        tmp_path / "concurrent.sqlite3",
+        adapters={"codex_local": CodexDesktopAdapter()},
+        codex_classifier=lambda _a: "local",
+    )
     try:
         cdisp.set_route_mode("codex_local", "active")
         errors: list[Exception] = []

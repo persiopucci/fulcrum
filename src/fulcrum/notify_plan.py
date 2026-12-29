@@ -8,7 +8,18 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
+from fulcrum.broker_events import (
+    event_handled_message_ids_ro,
+    read_route_modes_ro,
+    route_for_runtime_address,
+)
+from fulcrum.codex_guard import (
+    FROZEN_CODEX_REASONS,
+    classify_codex_target,
+    snapshot_wake_dispatch_state,
+    persisted_codex_routes_ro,
+)
+from fulcrum.notify_verify import active_peers, canonical_bus_root, read_envelope, verified_wake
 from fulcrum.storage import StorageLayout
 
 DEFAULTS: dict[str, Any] = {
@@ -49,7 +60,7 @@ def _finite_float(val: Any) -> float | None:
         return None
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return num if math.isfinite(num) else None
 
@@ -64,6 +75,7 @@ def scan(
     unread: list[dict[str, Any]] = []
     finished: dict[str, str] = {}
     seen: set[str] = set()
+    root = canonical_bus_root(inbox, cfg)
     if not inbox.is_dir():
         return unread, finished, seen
     done = state["done"]
@@ -82,11 +94,14 @@ def scan(
                 if mid in done:
                     continue
                 try:
-                    env = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
+                    env = read_envelope(inbox, path)
+                except (OSError, ValueError, RecursionError):
                     continue
-                if not isinstance(env, dict):
-                    continue
+                if env.get("type") == "bus.v1" or "signature" in env or "recipient_identity" in env:
+                    verified = verified_wake(root, mid, addr, now)
+                    if verified is None:
+                        continue
+                    env = verified
                 raw_mid = env.get("message_id")
                 raw_to = env.get("to")
                 if (raw_mid is not None and (not isinstance(raw_mid, str) or raw_mid != mid)) or (
@@ -128,45 +143,22 @@ def scan(
                             "wake_owner": env.get("wake_owner"),
                             "created_at": env.get("created_at"),
                             "created_epoch": created_val,
+                            "expires_at_epoch": exp_val,
                             "preview": _preview(env.get("body"), int(cfg["preview_chars"])),
                         }
                     )
     return unread, finished, seen
 
 
-def _load_json_checked(path: Path, expected_type: type, default: Any) -> Any:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
-    if not isinstance(data, expected_type):
-        raise ValueError(f"Expected {expected_type.__name__} in {path.name}")
-    return data
-
-
 def enrolled_addresses(cfg: dict[str, Any], inbox: Path | None = None) -> set[str] | None:
-    """Addresses enrolled in the session bus (read-only view of its registry), or None for 'all'."""
+    """Addresses in the active registry, or None for all unsigned recipients."""
+    root = canonical_bus_root(inbox or _state_root() / "inbox", cfg)
     if cfg["recipients"] == "all":
         return None
-    if cfg["peers_file"]:
-        path = Path(cfg["peers_file"]).expanduser()
-        bus_dir = path.parent
-    else:
-        bus_dir = (inbox.parent / "bus-v1") if inbox is not None else (_state_root() / "bus-v1")
-        path = bus_dir / "peers.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("peers registry must be a JSON object")
-        rev_list = _load_json_checked(bus_dir / "session-revocations.json", list, [])
-        policy = _load_json_checked(bus_dir / "session-policy.json", dict, {})
-        pol_rev = policy.get("revoked", [])
-        if not isinstance(pol_rev, list):
-            raise ValueError("session-policy revoked must be a list")
-        revoked = {x for x in (*rev_list, *pol_rev) if isinstance(x, str)}
-        return {k for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and k not in revoked}
-    except (OSError, ValueError):
-        log(f"peer registry unreadable ({path.name}); no recipients enrolled")
+        return set(active_peers(root))
+    except (OSError, ValueError, RecursionError):
+        log("peer registry unreadable (peers.json); no recipients enrolled")
         return set()
 
 
@@ -177,24 +169,30 @@ def plan(
     now: float,
     *,
     inbox: Path | None = None,
+    codex_classifier: Any = None,
+    codex_policy: str = "strict",
 ) -> dict[str, Any]:
     """Decide what to announce. Pure function of its inputs."""
+    policy = codex_policy if codex_policy in ("transition_observe", "strict") else "strict"
     first_run = not state.get("initialized")
     notified = state["notified"]
     enrolled = enrolled_addresses(cfg, inbox=inbox)
-    bus_dir = (
-        Path(cfg["peers_file"]).expanduser().parent
-        if cfg["peers_file"]
-        else ((inbox.parent / "bus-v1") if inbox is not None else (_state_root() / "bus-v1"))
-    )
+    bus_dir = canonical_bus_root(inbox or _state_root() / "inbox", cfg)
     dispatch_db = bus_dir / "dispatch.sqlite3"
     gemini_root = StorageLayout.resolve().home / ".gemini"
     route_modes = read_route_modes_ro(dispatch_db)
     handled_ids = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in unread])
+    persisted_codex = persisted_codex_routes_ro(
+        dispatch_db,
+        [m["message_id"] for m in unread if str(m.get("to", "")).startswith("codex:")],
+    )
+    wake = snapshot_wake_dispatch_state(bus_dir / "wake-dispatch.json")
+    codex_kind_by_to: dict[str, str] = {}
     grok_names = cfg["grok_names"]
     unenrolled = 0
     excluded: dict[str, int] = {}
     excluded_events: dict[str, int] = {}
+    excluded_codex: dict[str, int] = {}
     announce: list[dict[str, Any]] = []
     seeded: list[dict[str, Any]] = []
     for msg in unread:
@@ -203,8 +201,41 @@ def plan(
         if msg["message_id"] in handled_ids:
             excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
             continue
+        resolved_route: str | None = None
+        if msg["to"].startswith("codex:"):
+            if wake.corrupt:
+                excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
+                continue
+            if (msg["message_id"], msg["to"]) in wake.claimed:
+                continue
+            p_entry = persisted_codex.get((msg["message_id"], msg["to"]))
+            if msg["to"] not in codex_kind_by_to:
+                codex_kind_by_to[msg["to"]] = classify_codex_target(msg["to"], codex_classifier=codex_classifier)
+            kind = codex_kind_by_to[msg["to"]]
+            allow_trans_unknown = (
+                kind == "unknown"
+                and policy == "transition_observe"
+                and route_modes.get("codex_local", "legacy") in ("legacy", "observe")
+            )
+            c_route = "codex_local" if (kind == "local" or allow_trans_unknown) else "codex_remote"
+            if (kind != "local" and not allow_trans_unknown) or (
+                p_entry is not None and (p_entry[0] != c_route or p_entry[2] in FROZEN_CODEX_REASONS)
+            ):
+                excluded_codex[msg["to"]] = excluded_codex.get(msg["to"], 0) + 1
+                continue
+            resolved_route = "codex_local"
         try:
-            if route_modes.get(route_for_runtime_address(msg["to"], gemini_root=gemini_root)) == "active":
+            route = (
+                resolved_route
+                if resolved_route is not None
+                else route_for_runtime_address(
+                    msg["to"],
+                    gemini_root=gemini_root,
+                    codex_classifier=codex_classifier,
+                    codex_policy=policy,
+                )
+            )
+            if route_modes.get(route) == "active":
                 excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
                 continue
         except ValueError:
@@ -246,11 +277,13 @@ def plan(
         by_to.setdefault(msg["to"], []).append(msg)
     return {
         "first_run": first_run,
+        "wake_digest": wake.digest,
         "seeded": seeded,
         "by_to": by_to,
         "unenrolled": unenrolled,
         "excluded_by_grok_names": excluded,
         "excluded_by_active_events": excluded_events,
+        "excluded_by_codex_guard": excluded_codex,
     }
 
 

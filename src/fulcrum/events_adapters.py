@@ -141,6 +141,10 @@ class CodexRemoteAdapter:
         self._endpoint = authorized_endpoint.strip() if authorized_endpoint else ""
         self._submitter = submitter
 
+    def has_authorized_submitter(self) -> bool:
+        """Return True iff both an authorized endpoint and callable submitter are configured."""
+        return bool(self._endpoint and callable(self._submitter))
+
     def dispatch(
         self,
         item: DispatchTarget,

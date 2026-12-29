@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import json
-import math
 import os
 import socket
 import sqlite3
@@ -14,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, build_capabilities_matrix
+from fulcrum.events_metrics import empty_metrics_snapshot, query_metrics_snapshot
 from fulcrum.storage import StorageLayout, ensure_private_dir
 
 STATES = (
@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
     network_ms REAL,
     lease_owner TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
+    ownership_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE(message_id, recipient, event_type)
 );
 
@@ -142,13 +143,6 @@ def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
         os.umask(prev_umask)
 
 
-def percentile(sorted_vals: list[float], pct: float) -> float | None:
-    if not sorted_vals:
-        return None
-    idx = max(0, min(len(sorted_vals) - 1, int((pct / 100.0) * (len(sorted_vals) - 1))))
-    return round(sorted_vals[idx], 3)
-
-
 def row_to_target(row: sqlite3.Row) -> DispatchTarget:
     return DispatchTarget(
         message_id=str(row["message_id"]),
@@ -161,105 +155,6 @@ def row_to_target(row: sqlite3.Row) -> DispatchTarget:
         created_at_epoch=float(row["created_at_epoch"]),
         expires_at_epoch=float(row["expires_at_epoch"]),
     )
-
-
-def query_metrics_snapshot(
-    conn: sqlite3.Connection,
-    route_modes: dict[str, str],
-    empty_queue_ai_calls: int,
-    *,
-    now: float | None = None,
-    unconfirmed_after_s: float = 120.0,
-) -> dict[str, Any]:
-    """Compute SQL-side telemetry without exposing message bodies, secrets, or tokens."""
-    ts = time.time() if now is None else float(now)
-    after_s = float(unconfirmed_after_s)
-    if not math.isfinite(ts) or not math.isfinite(after_s) or after_s < 0.0:
-        raise ValueError("now and unconfirmed_after_s must be finite with unconfirmed_after_s >= 0")
-    started_tx = not conn.in_transaction
-    if started_tx:
-        conn.execute("BEGIN")
-    try:
-        return _query_metrics_snapshot_in_tx(conn, route_modes, empty_queue_ai_calls, ts, after_s)
-    finally:
-        if started_tx and conn.in_transaction:
-            conn.execute("COMMIT")
-
-
-def _query_metrics_snapshot_in_tx(
-    conn: sqlite3.Connection,
-    route_modes: dict[str, str],
-    empty_queue_ai_calls: int,
-    ts: float,
-    after_s: float,
-) -> dict[str, Any]:
-    by_state = {r["state"]: int(r["cnt"]) for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state")}
-    by_reason = {
-        r["outcome_reason"]: int(r["cnt"])
-        for r in conn.execute("SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason")
-    }
-    backlog_count, oldest, expired_in_observe, expired_in_legacy = 0, None, 0, 0
-    for r in conn.execute(
-        "SELECT route, SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
-        "MIN(CASE WHEN expires_at_epoch > ? THEN persisted_at ELSE NULL END) AS live_oldest, "
-        "SUM(CASE WHEN expires_at_epoch <= ? THEN 1 ELSE 0 END) AS exp_cnt "
-        "FROM dispatches WHERE state IN ('persisted', 'queued') "
-        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') GROUP BY route",
-        (ts, ts, ts),
-    ):
-        backlog_count += int(r["live_cnt"] or 0)
-        if r["live_oldest"] is not None:
-            row_oldest_f = float(r["live_oldest"])
-            oldest = row_oldest_f if oldest is None else min(oldest, row_oldest_f)
-        rmode = route_modes.get(str(r["route"]), "legacy")
-        exp_cnt = int(r["exp_cnt"] or 0)
-        if rmode == "observe":
-            expired_in_observe += exp_cnt
-        elif rmode == "legacy":
-            expired_in_legacy += exp_cnt
-    unconfirmed_row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM dispatches WHERE state = 'adapter_accepted' "
-        "AND expires_at_epoch > ? AND (? - COALESCE(accepted_at, created_at_epoch)) > ?",
-        (ts, ts, after_s),
-    ).fetchone()
-    unconfirmed_accepted_count = int(unconfirmed_row["cnt"] or 0) if unconfirmed_row is not None else 0
-    max_queue_age_s = round(max(0.0, ts - oldest), 3) if oldest is not None else 0.0
-    p_to_a, batch_vals, net_vals, start_vals, ack_vals = [], [], [], [], []
-    for r in conn.execute(
-        "SELECT persisted_at, attempt_started_at, batch_ms, network_ms, native_started_at, acked_at "
-        "FROM dispatches WHERE attempt_started_at IS NOT NULL OR native_started_at IS NOT NULL OR acked_at IS NOT NULL"
-    ):
-        if r["attempt_started_at"] is not None:
-            p_to_a.append(max(0.0, (float(r["attempt_started_at"]) - float(r["persisted_at"])) * 1000.0))
-        if r["batch_ms"] is not None:
-            batch_vals.append(float(r["batch_ms"]))
-        if r["network_ms"] is not None:
-            net_vals.append(float(r["network_ms"]))
-        if r["native_started_at"] is not None:
-            start_vals.append(max(0.0, (float(r["native_started_at"]) - float(r["persisted_at"])) * 1000.0))
-        if r["acked_at"] is not None:
-            ack_vals.append(max(0.0, (float(r["acked_at"]) - float(r["persisted_at"])) * 1000.0))
-    for lst in (p_to_a, batch_vals, net_vals, start_vals, ack_vals):
-        lst.sort()
-    return {
-        "total": sum(by_state.values()),
-        "by_state": by_state,
-        "by_reason": by_reason,
-        "backlog_count": backlog_count,
-        "expired_in_observe": expired_in_observe,
-        "expired_in_legacy": expired_in_legacy,
-        "unconfirmed_accepted_count": unconfirmed_accepted_count,
-        "max_queue_age_s": max_queue_age_s,
-        "empty_queue_ai_calls": empty_queue_ai_calls,
-        "routes": route_modes,
-        "stage_latency_ms": {
-            "persist_to_attempt": {"samples": len(p_to_a), "p50": percentile(p_to_a, 50), "p95": percentile(p_to_a, 95)},
-            "batch": {"samples": len(batch_vals), "p50": percentile(batch_vals, 50), "p95": percentile(batch_vals, 95)},
-            "network": {"samples": len(net_vals), "p50": percentile(net_vals, 50), "p95": percentile(net_vals, 95)},
-            "native_start": {"samples": len(start_vals), "p50": percentile(start_vals, 50), "p95": percentile(start_vals, 95)},
-            "ack": {"samples": len(ack_vals), "p50": percentile(ack_vals, 50), "p95": percentile(ack_vals, 95)},
-        },
-    }
 
 
 def apply_individual_results(
@@ -275,14 +170,15 @@ def apply_individual_results(
     with Tx(conn, lock):
         for row, result in items:
             outcome = result.outcome
-            attempts = int(row["attempts"]) + 1
+            attempts = int(row["attempts"])
+            lease = (row["id"], row["lease_owner"], row["ownership_version"])
             backoff = base_backoff_s * (2 ** min(attempts - 1, 5))
             if outcome == "accepted":
                 conn.execute(
                     "UPDATE dispatches SET state = 'adapter_accepted', outcome_reason = '', "
                     "accepted_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts, result.batch_ms, result.network_ms, row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts, result.batch_ms, result.network_ms, *lease),
                 )
             elif outcome == "native_started":
                 started = result.native_started_at if result.native_started_at is not None else ts
@@ -290,8 +186,8 @@ def apply_individual_results(
                     "UPDATE dispatches SET state = 'native_started', outcome_reason = '', "
                     "accepted_at = COALESCE(accepted_at, ?), native_started_at = ?, "
                     "batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts, started, result.batch_ms, result.network_ms, row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts, started, result.batch_ms, result.network_ms, *lease),
                 )
             elif outcome == "pre_send_failed":
                 retry_at = (ts + backoff) if attempts < max_attempts else None
@@ -299,22 +195,22 @@ def apply_individual_results(
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
                     "next_retry_at = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (final_reason, retry_at, result.reason[:200], *lease),
                 )
             elif outcome == "ambiguous_outcome":
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
                     "next_retry_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], *lease),
                 )
             elif outcome == "refused":
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = 'refused', "
                     "next_retry_at = NULL, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (result.reason[:200], *lease),
                 )
             else:
                 retry_at = (ts + backoff) if attempts < max_attempts else None
@@ -322,8 +218,8 @@ def apply_individual_results(
                 conn.execute(
                     "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
                     "next_retry_at = ?, lease_owner = '', last_error = ? "
-                    "WHERE id = ? AND state = 'attempting'",
-                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                    "WHERE id = ? AND state = 'attempting' AND lease_owner = ? AND ownership_version = ?",
+                    (final_reason, retry_at, result.reason[:200], *lease),
                 )
 
 
@@ -429,6 +325,7 @@ def fetch_active_candidate_page(
         JOIN routes r ON r.route = d.route
         WHERE r.mode = 'active'
           AND d.state = 'queued'
+          AND d.lease_owner = ''
           AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
           AND (d.next_retry_at IS NULL OR d.next_retry_at <= ?)
           AND (d.created_at_epoch > ? OR (d.created_at_epoch = ? AND d.id > ?))
@@ -506,6 +403,12 @@ def cli_events(
     """Handle `fulcrum events` read-only queries and explicit per-route mode changes."""
     target_db = Path(db_path) if db_path else (layout.state_dir / "bus-v1" / "dispatch.sqlite3")
     if cmd in ("set-mode", "revert"):
+        from fulcrum.codex_cutover import validate_canonical_bus_db
+
+        try:
+            target_db = validate_canonical_bus_db(layout.state_dir / "bus-v1", target_db)
+        except ValueError:
+            return 2
         if route not in VALID_ROUTES:
             return 2
         if cmd == "set-mode" and mode not in ROUTE_MODES:
@@ -513,10 +416,13 @@ def cli_events(
         lock = threading.RLock()
         conn = open_private_sqlite(target_db)
         try:
+            from fulcrum.codex_ownership import ensure_ownership_schema
+
             conn.executescript(SCHEMA_SQL)
+            ensure_ownership_schema(conn, lock)
             init_default_routes(conn, lock)
-            ts = time.time()
             with Tx(conn, lock):
+                ts = time.time()
                 if cmd == "set-mode":
                     assert mode is not None
                     conn.execute(
@@ -526,20 +432,16 @@ def cli_events(
                     )
                     reconciled_legacy = 0
                     if mode == "active":
-                        # Mark pre-cutover queued/persisted rows legacy_owned so activating a route never replays them.
-                        cur = conn.execute(
-                            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL "
-                            "WHERE route = ? AND state IN ('persisted', 'queued') "
-                            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
-                            (route,),
-                        )
-                        reconciled_legacy = cur.rowcount
+                        from fulcrum.codex_cutover import promote_route_to_active_tx
+
+                        reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db)
                     out: dict[str, Any] = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
                 else:
                     conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                     cur = conn.execute(
                         "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
-                        "lease_owner = '', next_retry_at = ? WHERE route = ? AND state = 'attempting'",
+                        "lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 "
+                        "WHERE route = ? AND state = 'attempting'",
                         (ts, route),
                     )
                     out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}
@@ -552,23 +454,7 @@ def cli_events(
     default_modes = {r: "legacy" for r in VALID_ROUTES}
     if not target_db.exists() or target_db.stat().st_size == 0:
         if cmd == "dispatch-metrics":
-            empty = {
-                "total": 0,
-                "by_state": {},
-                "by_reason": {},
-                "backlog_count": 0,
-                "expired_in_observe": 0,
-                "expired_in_legacy": 0,
-                "unconfirmed_accepted_count": 0,
-                "max_queue_age_s": 0.0,
-                "empty_queue_ai_calls": 0,
-                "routes": default_modes,
-                "stage_latency_ms": {
-                    k: {"samples": 0, "p50": None, "p95": None}
-                    for k in ("persist_to_attempt", "batch", "network", "native_start", "ack")
-                },
-            }
-            print(json.dumps(empty, indent=2, sort_keys=True))
+            print(json.dumps(empty_metrics_snapshot(default_modes), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
             print(json.dumps(build_capabilities_matrix(default_modes), indent=2))
@@ -584,7 +470,7 @@ def cli_events(
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
             modes[r["route"]] = r["mode"]
         if cmd == "dispatch-metrics":
-            print(json.dumps(query_metrics_snapshot(conn, modes, 0), indent=2, sort_keys=True))
+            print(json.dumps(query_metrics_snapshot(conn, modes, 0, now=time.time()), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
             print(json.dumps(build_capabilities_matrix(modes), indent=2))

@@ -2,21 +2,93 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import socket
-import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fulcrum.codex_guard import (
+    CODEX_GUARD_REASONS,
+    CodexTargetKind,
+    DeliveryDecision,
+    FROZEN_CODEX_REASONS,
+    classify_codex_target,
+    connect_ro as _connect_ro,
+    freeze_codex_conflict_conn,
+    freeze_codex_conflict_db,
+    is_claimed_local,
+    is_wake_state_corrupt,
+    local_wake_claimed_ids_ro,
+    persisted_codex_routes_ro,
+    resolve_codex_decision,
+)
+from fulcrum.codex_host import resolve_codex_policy
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import VALID_ROUTES, DispatchTarget
+from fulcrum.inbox_recovery import (
+    MAX_SKIP_CACHE_ENTRIES,
+    SAFETY_RESCAN_SECONDS,
+    recover_signed_inbox,
+)
 
 EVENTS_WAKE_SOCKET = "events-wake.sock"
 TRIAGE_FEED_SOCKET = "triage-feed.sock"
+_PROTECTED_STATES: frozenset[str] = frozenset({"attempting", "adapter_accepted", "native_started", "acked", "replied"})
+_PROTECTED_LEASES: frozenset[str] = frozenset({
+    "legacy:inflight", "legacy:accepted", "legacy:uncertain",
+    "notify:inflight", "notify:accepted", "notify:uncertain",
+})
+_SETTLED_REASONS: frozenset[str] = frozenset({
+    "refused", "max_attempts", "uncertain", "uncertain_exhausted",
+    "suppressed_silent", "max_hops", "expired", "revoked",
+})
+
+
+def _is_settled_or_active(state: str, reason: str, lease: str) -> bool:
+    return state in _PROTECTED_STATES or lease in _PROTECTED_LEASES or reason in _SETTLED_REASONS
+
+
+def _read_wake_row_ro(db_path: Path, message_id: str, recipient: str) -> tuple[str, str, str, str] | None:
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return None
+    conn = _connect_ro(db_path)
+    try:
+        row = conn.execute(
+            "SELECT route, state, outcome_reason, lease_owner FROM dispatches "
+            "WHERE message_id = ? AND recipient = ? AND event_type = 'wake'",
+            (message_id, recipient),
+        ).fetchone()
+        return (str(row[0]), str(row[1]), str(row[2]), str(row[3])) if row is not None else None
+    finally:
+        conn.close()
+
+__all__ = [
+    "CODEX_GUARD_REASONS",
+    "CodexTargetKind",
+    "DeliveryDecision",
+    "EVENTS_WAKE_SOCKET",
+    "FROZEN_CODEX_REASONS",
+    "TRIAGE_FEED_SOCKET",
+    "MAX_SKIP_CACHE_ENTRIES",
+    "SAFETY_RESCAN_SECONDS",
+    "BrokerEventsBridge",
+    "classify_codex_target",
+    "emit_triage_datagram",
+    "event_handled_message_ids_ro",
+    "freeze_codex_conflict_conn",
+    "freeze_codex_conflict_db",
+    "is_claimed_local",
+    "is_wake_state_corrupt",
+    "local_wake_claimed_ids_ro",
+    "persisted_codex_routes_ro",
+    "pulse_wake_socket",
+    "read_route_modes_ro",
+    "recover_signed_inbox",
+    "route_for_runtime_address",
+]
 
 
 def pulse_wake_socket(bus_root: Path, *, dgram_sock: socket.socket | None = None) -> None:
@@ -60,14 +132,23 @@ def emit_triage_datagram(
         return False
 
 
-def route_for_runtime_address(address: str, *, gemini_root: Path | None = None) -> str:
+def route_for_runtime_address(
+    address: str,
+    *,
+    gemini_root: Path | None = None,
+    codex_classifier: Callable[[str], str] | None = None,
+    codex_policy: str = "strict",
+) -> str:
     """Resolve canonical Fulcrum event route from a recipient session address."""
     if ":" not in address:
         raise ValueError(f"Invalid session address {address!r}")
     runtime, _, sid = address.partition(":")
     runtime = runtime.strip().lower()
     if runtime == "codex":
-        return "codex_local"
+        kind = classify_codex_target(address, codex_classifier=codex_classifier)
+        if kind == "local" or (kind == "unknown" and codex_policy == "transition_observe"):
+            return "codex_local"
+        return "codex_remote"
     if runtime == "agy":
         root = gemini_root if gemini_root is not None else (Path.home() / ".gemini")
         cli_db = root / "antigravity-cli" / "conversations" / f"{sid}.db"
@@ -82,17 +163,6 @@ def route_for_runtime_address(address: str, *, gemini_root: Path | None = None) 
             raise ValueError(f"Unsupported muse address {address!r}")
         return "muse_mewie"
     raise ValueError(f"Unsupported runtime {runtime!r}")
-
-
-def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        conn.close()
-        raise
-    return conn
 
 
 def read_route_modes_ro(db_path: Path) -> dict[str, str]:
@@ -127,9 +197,10 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
             placeholders = ",".join("?" for _ in chunk)
             sql = (
                 f"SELECT message_id FROM dispatches WHERE message_id IN ({placeholders}) "
-                "AND (state IN ('adapter_accepted', 'native_started', 'acked', 'replied') "
+                "AND (state IN ('attempting', 'adapter_accepted', 'native_started', 'acked', 'replied') "
                 "OR outcome_reason IN ('refused', 'max_attempts', 'uncertain', 'uncertain_exhausted', "
-                "'suppressed_silent', 'max_hops', 'expired', 'revoked'))"
+                "'suppressed_silent', 'max_hops', 'expired', 'revoked', "
+                "'codex_target_unknown', 'codex_target_ambiguous', 'durable_no_submitter'))"
             )
             for row in conn.execute(sql, chunk):
                 handled.add(str(row[0]))
@@ -141,10 +212,24 @@ def event_handled_message_ids_ro(db_path: Path, message_ids: list[str] | set[str
 class BrokerEventsBridge:
     """Records broker deliveries, acks, and replies into dispatch.sqlite3 over WAL."""
 
-    def __init__(self, bus: Any) -> None:
+    def __init__(
+        self,
+        bus: Any,
+        *,
+        codex_classifier: Callable[[str], str] | None = None,
+        codex_policy: str | None = None,
+        remote_submitter_ready: Callable[[], bool] | bool | None = None,
+    ) -> None:
         self.bus = bus
         self.db_path: Path = bus.root / "dispatch.sqlite3"
         self.gemini_root: Path = bus.layout.home / ".gemini"
+        self.codex_classifier = codex_classifier
+        self.codex_policy = (
+            ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+            if codex_policy is not None
+            else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        )
+        self.remote_submitter_ready = remote_submitter_ready
         self._lock = threading.RLock()
         self._disp: EventDispatcher | None = None
         self._dgram_sock: socket.socket | None = None
@@ -165,8 +250,73 @@ class BrokerEventsBridge:
                 self._disp = EventDispatcher(
                     self.db_path,
                     is_revoked=lambda addr: addr in self.bus.revoked_addresses(),
+                    codex_classifier=self.codex_classifier,
+                    codex_policy=self.codex_policy,
+                    remote_submitter_ready=self.remote_submitter_ready,
                 )
             return self._disp
+
+    def freeze_conflict(self, message_id: str, recipient: str) -> bool:
+        disp = self._dispatcher()
+        assert disp.conn is not None
+        return freeze_codex_conflict_conn(disp.conn, disp._lock, message_id, recipient)
+
+    def resolve_wake_decision(self, target: str, message_id: str) -> DeliveryDecision | None:
+        """Resolve a single wake decision from persisted dispatch state and current classifier."""
+        if target in ("all", "broadcast"):
+            return None
+        modes = read_route_modes_ro(self.db_path)
+        handled = message_id in event_handled_message_ids_ro(self.db_path, [message_id])
+        if target.startswith("codex:"):
+            persisted = persisted_codex_routes_ro(self.db_path, [message_id]).get((message_id, target))
+            claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
+            decision, _persist_guard, should_freeze = resolve_codex_decision(
+                message_id,
+                target,
+                persisted=persisted,
+                claimed_local=is_claimed_local(claimed, message_id, target),
+                codex_classifier=self.codex_classifier,
+                modes=modes,
+                corrupt_wake_state=is_wake_state_corrupt(claimed),
+                has_remote_submitter=self._dispatcher().has_remote_submitter(),
+                codex_policy=self.codex_policy,
+            )
+            if should_freeze:
+                if not self.freeze_conflict(message_id, target):
+                    fresh = _read_wake_row_ro(self.db_path, message_id, target)
+                    if fresh is not None:
+                        if fresh[2] in FROZEN_CODEX_REASONS:
+                            f_kind: CodexTargetKind = (
+                                "unknown" if fresh[2] == "codex_target_unknown"
+                                else ("durable" if fresh[2] == "durable_no_submitter" else "ambiguous")
+                            )
+                            return DeliveryDecision(
+                                message_id, target, fresh[0], modes.get(fresh[0], "legacy"), f_kind, fresh[2], self.codex_policy
+                            )
+                        if handled or _is_settled_or_active(fresh[1], fresh[2], fresh[3]):
+                            return DeliveryDecision(
+                                message_id, target, fresh[0], modes.get(fresh[0], "legacy"),
+                                decision.codex_kind, "events-handled", self.codex_policy,
+                            )
+            elif decision.guard_reason == "codex_target_ambiguous":
+                cur_row = _read_wake_row_ro(self.db_path, message_id, target)
+                if cur_row is not None and cur_row[2] not in FROZEN_CODEX_REASONS and (
+                    handled or _is_settled_or_active(cur_row[1], cur_row[2], cur_row[3])
+                ):
+                    return DeliveryDecision(
+                        message_id, target, cur_row[0], modes.get(cur_row[0], "legacy"),
+                        decision.codex_kind, "events-handled", self.codex_policy,
+                    )
+            if decision.guard_reason is None and decision.mode != "active" and handled:
+                return DeliveryDecision(message_id, target, decision.route, decision.mode, decision.codex_kind, "events-handled")
+            return decision
+        try:
+            route = route_for_runtime_address(target, gemini_root=self.gemini_root)
+        except ValueError:
+            return None
+        mode = modes.get(route, "legacy")
+        guard = "events-handled" if (mode != "active" and handled) else None
+        return DeliveryDecision(message_id, target, route, mode, None, guard)
 
     def close(self) -> None:
         with self._lock:
@@ -184,7 +334,12 @@ class BrokerEventsBridge:
         if target in ("all", "broadcast"):
             return "legacy"
         try:
-            route = route_for_runtime_address(target, gemini_root=self.gemini_root)
+            route = route_for_runtime_address(
+                target,
+                gemini_root=self.gemini_root,
+                codex_classifier=self.codex_classifier,
+                codex_policy=self.codex_policy,
+            )
         except ValueError:
             return "legacy"
         return read_route_modes_ro(self.db_path).get(route, "legacy")
@@ -203,13 +358,38 @@ class BrokerEventsBridge:
         is_reply: bool = False,
         parent_id: str | None = None,
         body: str | None = None,
-    ) -> None:
-        try:
-            route = route_for_runtime_address(recipient, gemini_root=self.gemini_root)
-        except ValueError:
-            # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
-            return
+    ) -> DeliveryDecision | None:
         disp = self._dispatcher()
+        modes = disp.route_modes()
+        persist_guard: str | None = None
+        decision: DeliveryDecision
+        if recipient.startswith("codex:"):
+            existing_rec = disp.get_record(message_id, recipient)
+            persisted = (
+                (str(existing_rec["route"]), str(existing_rec["state"]), str(existing_rec["outcome_reason"]))
+                if existing_rec is not None
+                else None
+            )
+            claimed = local_wake_claimed_ids_ro(self.bus.root / "wake-dispatch.json")
+            decision, persist_guard, _ = resolve_codex_decision(
+                message_id,
+                recipient,
+                persisted=persisted,
+                claimed_local=is_claimed_local(claimed, message_id, recipient),
+                codex_classifier=self.codex_classifier,
+                modes=modes,
+                corrupt_wake_state=is_wake_state_corrupt(claimed),
+                has_remote_submitter=disp.has_remote_submitter(),
+                codex_policy=self.codex_policy,
+            )
+            route = decision.route
+        else:
+            try:
+                route = route_for_runtime_address(recipient, gemini_root=self.gemini_root)
+            except ValueError:
+                # Non-event runtimes (e.g. claude/gemini/chatgpt) remain inbox-only without failing delivery.
+                return None
+            decision = DeliveryDecision(message_id, recipient, route, modes.get(route, "legacy"))
         if is_reply and parent_id:
             disp.record_reply(parent_id, sender, at=created_at_epoch)
         expect_reply = (not is_reply) and (notification_policy == "wake")
@@ -224,16 +404,46 @@ class BrokerEventsBridge:
             created_at_epoch=float(created_at_epoch),
             expires_at_epoch=float(expires_at_epoch),
         )
-        disp.persist_intent(
+        is_tentative_unknown = (
+            recipient.startswith("codex:") and decision.codex_kind == "unknown" and decision.guard_reason is None
+        )
+        eff_route, eff_state, eff_reason, eff_lease = disp.persist_intent_resolved(
             target,
             event_type="wake",
             expect_reply=expect_reply,
             is_receipt=(notification_policy != "wake"),
             is_terminal_reply=False,
             source_type="bus.v1",
-            signal=True,
+            signal=(persist_guard is None),
             now=created_at_epoch,
+            outcome_reason_override=persist_guard,
+            authoritative_route=(not is_tentative_unknown),
         )
+        is_already_active = _is_settled_or_active(eff_state, eff_reason, eff_lease)
+        if recipient.startswith("codex:") and (
+            eff_route != decision.route
+            or eff_reason in FROZEN_CODEX_REASONS
+            or is_already_active
+        ):
+            if eff_reason in FROZEN_CODEX_REASONS:
+                eff_kind: CodexTargetKind = (
+                    "unknown"
+                    if eff_reason == "codex_target_unknown"
+                    else ("durable" if eff_reason == "durable_no_submitter" else "ambiguous")
+                )
+                eff_guard: str | None = eff_reason
+            elif is_already_active:
+                eff_kind = decision.codex_kind or "unknown"
+                eff_guard = "events-handled"
+            elif is_tentative_unknown and eff_route != decision.route:
+                eff_kind = "unknown"
+                eff_guard = "codex_target_unknown"
+            else:
+                eff_kind = "ambiguous"
+                eff_guard = decision.guard_reason if eff_route == decision.route else "codex_target_ambiguous"
+            decision = DeliveryDecision(
+                message_id, recipient, eff_route, modes.get(eff_route, "legacy"), eff_kind, eff_guard, self.codex_policy
+            )
         dgram_sock = self._get_dgram_sock()
         pulse_wake_socket(self.bus.root, dgram_sock=dgram_sock)
         if body is not None:
@@ -257,190 +467,9 @@ class BrokerEventsBridge:
                 dgram_sock=dgram_sock,
             ):
                 self._triage_active = False
+        return decision
 
     def on_ack(self, recipient: str, message_id: str) -> None:
         disp = self._dispatcher()
         disp.record_ack(message_id, recipient)
         pulse_wake_socket(self.bus.root, dgram_sock=self._get_dgram_sock())
-
-
-MAX_SKIP_CACHE_ENTRIES = 8192
-SAFETY_RESCAN_SECONDS = 300.0
-SkipCacheKey = tuple[int, int, int, int, tuple[int, int, int, int] | None, str]
-SkipCacheEntry = tuple[SkipCacheKey, float, float | None]
-
-
-def _put_skip_cache(
-    cache: dict[str, SkipCacheEntry],
-    key: str,
-    val: SkipCacheEntry,
-) -> None:
-    if key in cache:
-        cache.pop(key, None)
-    else:
-        while len(cache) >= MAX_SKIP_CACHE_ENTRIES:
-            cache.pop(next(iter(cache)), None)
-    cache[key] = val
-
-
-def _ack_fingerprint(bus_root: Path, rt: str, sid: str, mid: str) -> tuple[int, int, int, int] | None:
-    try:
-        st = (bus_root / "acks" / rt / sid / f"{mid}.json").stat()
-        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-    except FileNotFoundError:
-        return ()  # type: ignore[return-value]
-    except OSError:
-        return None
-
-
-def recover_signed_inbox(
-    bus: Any,
-    disp: EventDispatcher,
-    *,
-    now: float | None = None,
-    skip_cache: dict[str, Any] | None = None,
-) -> int:
-    """Reconcile any unread signed bus.v1 envelopes on disk not yet recorded in dispatch.sqlite3."""
-    from fulcrum.bus import InvalidSignature, verify_delivery
-
-    ts = time.time() if now is None else float(now)
-    now_mono = time.monotonic()
-    inbox_dir: Path = bus.layout.inbox_dir
-    if not inbox_dir.is_dir():
-        return 0
-    peers = bus.peers()
-    peers_digest = hashlib.sha256(
-        json.dumps(sorted(peers.items()), separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    gemini_root = bus.layout.home / ".gemini"
-    with disp._lock:
-        assert disp.conn is not None
-        known = {
-            (str(r[0]), str(r[1]))
-            for r in disp.conn.execute("SELECT message_id, recipient FROM dispatches WHERE event_type = 'wake'")
-        }
-    seen_paths: set[str] | None = set() if skip_cache is not None else None
-    recovered = 0
-    try:
-        rt_entries = sorted(os.scandir(inbox_dir), key=lambda e: e.name)
-    except OSError:
-        return 0
-    for rt_entry in rt_entries:
-        try:
-            if rt_entry.is_symlink() or not rt_entry.is_dir(follow_symlinks=False):
-                continue
-            box_entries = sorted(os.scandir(rt_entry.path), key=lambda e: e.name)
-        except OSError:
-            continue
-        for box_entry in box_entries:
-            try:
-                if box_entry.is_symlink() or not box_entry.is_dir(follow_symlinks=False):
-                    continue
-            except OSError:
-                continue
-            addr = f"{rt_entry.name}:{box_entry.name}"
-            peer_key = peers.get(addr)
-            if not peer_key:
-                continue
-            try:
-                file_entries = list(os.scandir(box_entry.path))
-            except OSError:
-                continue
-            for env_entry in file_entries:
-                if not env_entry.name.endswith(".json"):
-                    continue
-                try:
-                    if env_entry.is_symlink() or not env_entry.is_file(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                mid = env_entry.name[:-5]
-                if (mid, addr) in known:
-                    continue
-                env_path_str = env_entry.path
-                try:
-                    st = env_entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                ack_fp = _ack_fingerprint(bus.root, rt_entry.name, box_entry.name, mid)
-                cache_key: SkipCacheKey = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, ack_fp, peers_digest)
-                if skip_cache is not None:
-                    assert seen_paths is not None
-                    seen_paths.add(env_path_str)
-                    cached = skip_cache.get(env_path_str)
-                    if cached is not None:
-                        c_key, c_mono, c_wall = cached
-                        wall_ok = c_wall is None or ts >= c_wall
-                        if c_key == cache_key and (now_mono - c_mono) < SAFETY_RESCAN_SECONDS and wall_ok:
-                            skip_cache.pop(env_path_str, None)
-                            skip_cache[env_path_str] = cached
-                            continue
-                try:
-                    raw_text = Path(env_path_str).read_text(encoding="utf-8")
-                except UnicodeError:
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                except OSError:
-                    # Transient I/O or permission errors must never be permanently negative-cached.
-                    continue
-                try:
-                    raw = json.loads(raw_text)
-                    frame = verify_delivery(raw, addr, mid, peers)
-                except (ValueError, KeyError, TypeError, OverflowError, InvalidSignature):
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                if frame.get("recipient_identity") != peer_key:
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                if float(frame["expires_at_epoch"]) <= ts:
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, ts))
-                    continue
-                if raw.get("acked"):
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                if frame.get("ack_policy") == "signed-v1" and bus.acknowledgment(addr, addr, mid):
-                    if skip_cache is not None and ack_fp is not None and len(ack_fp) == 4:
-                        # Cache external-ACK skips only when a present receipt stat matches before and after lookup.
-                        ack_fp_after = _ack_fingerprint(bus.root, rt_entry.name, box_entry.name, mid)
-                        if ack_fp_after == ack_fp:
-                            _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                try:
-                    route = route_for_runtime_address(addr, gemini_root=gemini_root)
-                except ValueError:
-                    if skip_cache is not None:
-                        _put_skip_cache(skip_cache, env_path_str, (cache_key, now_mono, None))
-                    continue
-                policy = str(frame.get("notification_policy") or "queue")
-                is_reply = bool(frame.get("in_reply_to"))
-                target = DispatchTarget(
-                    message_id=mid,
-                    recipient=addr,
-                    route=route,
-                    event_type="wake",
-                    sender=str(frame["from"]["address"]),
-                    correlation_id=str(frame["correlation_id"]),
-                    hop=int(frame.get("hop") or 1),
-                    created_at_epoch=float(frame["created_at_epoch"]),
-                    expires_at_epoch=float(frame["expires_at_epoch"]),
-                )
-                disp.persist_intent(
-                    target,
-                    expect_reply=(not is_reply) and (policy == "wake"),
-                    is_receipt=(policy != "wake"),
-                    is_terminal_reply=False,
-                    signal=True,
-                    now=ts,
-                )
-                if skip_cache is not None:
-                    skip_cache.pop(env_path_str, None)
-                recovered += 1
-    if skip_cache is not None and seen_paths is not None:
-        for stale_key in [k for k in skip_cache if k not in seen_paths]:
-            skip_cache.pop(stale_key, None)
-    return recovered

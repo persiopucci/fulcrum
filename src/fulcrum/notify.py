@@ -30,6 +30,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from fulcrum.broker_events import read_route_modes_ro
+from fulcrum.codex_cutover import (
+    acquire_notify_wake_reservation,
+    finalize_notify_wake_reservation,
+    mark_notify_wake_rearmed,
+)
+from fulcrum.codex_guard import _WAKE_UUID_RE, _reject_duplicate_keys, classify_codex_target, freeze_codex_conflict_db
+from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
 from fulcrum.codex_queue import queue_notice
 from fulcrum.notify_plan import (
     DEFAULTS,
@@ -40,6 +48,7 @@ from fulcrum.notify_plan import (
     wake_text,
     webhook_payload,
 )
+from fulcrum.notify_verify import _read_bounded_regular, batch_still_eligible, canonical_bus_root, validate_notify_state
 from fulcrum.storage import StorageLayout
 
 __all__ = [
@@ -114,7 +123,8 @@ def new_state() -> dict[str, Any]:
 
 def load_state(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_bounded_regular(path, 16 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
         if isinstance(data, dict) and data.get("version") == 1:
             for key, default in new_state().items():
                 data.setdefault(key, default)
@@ -195,7 +205,76 @@ class Effects:
         return result["status"] == "queue-accepted"
 
 
-# ---------------------------------------------------------------- cycle
+def _layout_for_paths(paths: dict[str, Path], cfg: dict[str, Any]) -> StorageLayout:
+    root = canonical_bus_root(paths["inbox"], cfg)
+    return StorageLayout.resolve(config_dir=paths["config"].parent, state_dir=root.parent)
+
+
+def _claim_initial_signed(
+    dispatch_db: Path,
+    batch: list[dict[str, Any]],
+    state: dict[str, Any],
+    now: float,
+    *,
+    codex_classifier: Callable[[str], str] | None = None,
+    codex_policy: str = "strict",
+) -> list[dict[str, Any]]:
+    claimed: list[dict[str, Any]] = []
+    modes = read_route_modes_ro(dispatch_db)
+    for m in batch:
+        mid = str(m["message_id"])
+        to = str(m["to"])
+        if m.get("type") != "bus.v1" or m.get("reminder"):
+            claimed.append(m)
+            continue
+        if not _WAKE_UUID_RE.fullmatch(mid):
+            continue
+        route = "codex_local" if to.startswith("codex:") else ("grok" if to.startswith("grok:") else "")
+        if not route:
+            claimed.append(m)
+            continue
+        freeze_conflict = False
+        if to.startswith("codex:"):
+            kind = classify_codex_target(to, codex_classifier=codex_classifier)
+            allow_trans_unknown = (
+                kind == "unknown"
+                and codex_policy == "transition_observe"
+                and modes.get("codex_local", "legacy") in ("legacy", "observe")
+            )
+            if kind != "local" and not allow_trans_unknown:
+                if kind in ("durable", "ambiguous"):
+                    freeze_codex_conflict_db(dispatch_db, mid, to)
+                continue
+            freeze_conflict = kind == "local"
+        attempts = int(state["failures"].get(mid, {}).get("attempts", 0)) + 1
+        exp = m.get("expires_at_epoch")
+        exp_val = float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else (now + 604800.0)
+        _st, ok = acquire_notify_wake_reservation(
+            dispatch_db,
+            message_id=mid,
+            recipient=to,
+            route=route,
+            sender=str(m.get("from") or "unknown:peer"),
+            correlation_id=str(m.get("correlation_id") or mid),
+            created_at_epoch=float(m.get("created_epoch") or now),
+            expires_at_epoch=exp_val,
+            attempts=attempts,
+            now=now,
+            should_freeze_route_conflict=freeze_conflict,
+            codex_classifier=codex_classifier if to.startswith("codex:") else None,
+            codex_policy=codex_policy if to.startswith("codex:") else None,
+        )
+        if ok:
+            claimed.append(m)
+    return claimed
+
+
+def _finalize_initial_signed(dispatch_db: Path, batch: list[dict[str, Any]], status: str, now: float) -> None:
+    for m in batch:
+        mid = str(m["message_id"])
+        if m.get("reminder") or m.get("type") != "bus.v1" or not _WAKE_UUID_RE.fullmatch(mid):
+            continue
+        finalize_notify_wake_reservation(dispatch_db, mid, str(m["to"]), status, now=now)
 
 
 def run_cycle(
@@ -207,9 +286,14 @@ def run_cycle(
     dry_run: bool = False,
     out: Callable[[str], None] = log,
 ) -> dict[str, Any]:
+    live = now is None
     now = time.time() if now is None else now
+    layout = _layout_for_paths(paths, cfg)
+    root = layout.state_dir / "bus-v1"
+    dispatch_db = root / "dispatch.sqlite3"
     summary: dict[str, Any] = {"notified": 0, "reminded": 0, "seeded": 0, "webhook_status": None, "wakes": {}, "busy": False}
     state_dir = paths["state"]
+    validate_notify_state(root, state_dir)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_fd = os.open(state_dir / "lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -221,23 +305,37 @@ def run_cycle(
         state_file = state_dir / "state.json"
         state = load_state(state_file)
         unread, finished, seen = scan(paths["inbox"], state, cfg, now)
-        decision = plan(unread, state, cfg, now, inbox=paths["inbox"])
+        classifier = build_codex_classifier(layout)
+        codex_policy = resolve_codex_policy(layout)
+        decision = plan(
+            unread, state, cfg, now, inbox=paths["inbox"], codex_classifier=classifier, codex_policy=codex_policy
+        )
         by_to = decision["by_to"]
         summary["excluded_by_grok_names"] = decision["excluded_by_grok_names"]
         summary["excluded_by_active_events"] = decision["excluded_by_active_events"]
+        summary["excluded_by_codex_guard"] = decision["excluded_by_codex_guard"]
         if dry_run:
             for address, count in decision["excluded_by_grok_names"].items():
                 out(f"DRY-RUN excluded by grok_names: {address} ({count} pending)")
         changed = False
         dirty = lambda: not dry_run  # noqa: E731
 
-        def reserve(batch):
+        def reserve(batch: list[dict[str, Any]], digest: str | None = None) -> bool:
+            previous = state["failures"].copy()
             # A crash after dispatch must not replay an ambiguous delivery.
             for m in batch:
                 mid = m["message_id"]
                 attempts = state["failures"].get(mid, {}).get("attempts", 0) + 1
                 state["failures"][mid] = dict(to=m["to"], attempts=attempts, status="uncertain", at=now)
             _atomic_write(state_file, json.dumps(state, sort_keys=True) + "\n")
+
+            if batch_still_eligible(root, batch, time.time() if live else now, digest):
+                return True
+            # No call was made. Restore any prior backoff and permit a fresh reservation.
+            state["failures"] = previous
+            _atomic_write(state_file, json.dumps(state, sort_keys=True) + "\n")
+            _finalize_initial_signed(dispatch_db, batch, "retry", now)
+            return False
 
         def failed(m, retryable):
             rec = state["failures"][m["message_id"]]
@@ -281,27 +379,31 @@ def run_cycle(
             elif not cfg["webhook_url"]:
                 out(f"Grok webhook is not configured; {len(grok_msgs)} messages pending")
             else:
-                reserve(grok_msgs)
-                not_sent = False
-                try:
-                    status = effects.post_webhook(payload, int(now))
-                except WebhookNotSent as exc:
-                    out(f"webhook not sent: {exc}")
-                    not_sent = True
-                    status = None
-                except OSError as exc:
-                    out(f"webhook not sent: {exc.__class__.__name__}")
-                    status = None
-                summary["webhook_status"] = status
-                if status is not None and 200 <= status < 300:
-                    for m in grok_msgs:
-                        _mark(state, m, now, "notified")
-                        summary["reminded" if m["reminder"] else "notified"] += 1
-                    out(f"webhook {status}: {len(grok_msgs)} msg to {sorted({m['to'] for m in grok_msgs})}")
-                else:
-                    for m in grok_msgs:
-                        failed(m, not_sent or status == 429)
-                changed = True
+                grok_msgs = _claim_initial_signed(dispatch_db, grok_msgs, state, now, codex_classifier=classifier, codex_policy=codex_policy)
+                if grok_msgs and reserve(grok_msgs):
+                    payload = webhook_payload(grok_msgs)
+                    not_sent = False
+                    try:
+                        status = effects.post_webhook(payload, int(now))
+                    except WebhookNotSent as exc:
+                        out(f"webhook not sent: {exc}")
+                        not_sent = True
+                        status = None
+                    except OSError as exc:
+                        out(f"webhook not sent: {exc.__class__.__name__}")
+                        status = None
+                    summary["webhook_status"] = status
+                    if status is not None and 200 <= status < 300:
+                        for m in grok_msgs:
+                            _mark(state, m, now, "notified")
+                            summary["reminded" if m["reminder"] else "notified"] += 1
+                        _finalize_initial_signed(dispatch_db, grok_msgs, "notified", now)
+                        out(f"webhook {status}: {len(grok_msgs)} msg to {sorted({m['to'] for m in grok_msgs})}")
+                    else:
+                        for m in grok_msgs:
+                            failed(m, not_sent or status == 429)
+                            _finalize_initial_signed(dispatch_db, [m], state["failures"][m["message_id"]]["status"], now)
+                    changed = True
 
         # --- Codex / AGY: one wake per recipient
         for addr, msgs in sorted(by_to.items()):
@@ -316,21 +418,27 @@ def run_cycle(
                 out(f"DRY-RUN wake {addr} ({runtime}, mode={mode}): {text}")
                 continue
             if runtime == "agy" or cfg["codex_wake"] == "log":
-                status = "logged-only"
+                wake_outcome = "logged-only"
             else:
-                reserve(msgs)
+                msgs = _claim_initial_signed(dispatch_db, msgs, state, now, codex_classifier=classifier, codex_policy=codex_policy)
+                if not msgs:
+                    continue
+                text = wake_text(addr, msgs)
+                if not reserve(msgs, decision["wake_digest"]):
+                    continue
                 ok = effects.wake_codex(addr, text)
-                status = "queue-accepted" if ok else "wake-failed"
+                wake_outcome = "queue-accepted" if ok else "wake-failed"
                 if ok:
                     state["last_wake"][addr] = now
-            summary["wakes"][addr] = status
-            out(f"wake {addr}: {status} ({len(msgs)} msg)")
+                _finalize_initial_signed(dispatch_db, msgs, "queue-accepted" if ok else "uncertain", now)
+            summary["wakes"][addr] = wake_outcome
+            out(f"wake {addr}: {wake_outcome} ({len(msgs)} msg)")
             for m in msgs:
-                if status == "wake-failed":
+                if wake_outcome == "wake-failed":
                     failed(m, False)
                     continue
-                _mark(state, m, now, status)
-                if status == "queue-accepted":
+                _mark(state, m, now, wake_outcome)
+                if wake_outcome == "queue-accepted":
                     summary["reminded" if m["reminder"] else "notified"] += 1
             changed = True
 
@@ -378,6 +486,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     paths = {"inbox": args.inbox_dir, "state": args.state_dir, "config": args.config}
+    try:
+        root = canonical_bus_root(paths["inbox"], cfg)
+        if not args.retry or _WAKE_UUID_RE.fullmatch(args.retry):
+            validate_notify_state(root, paths["state"])
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.retry:
         if args.status or args.dry_run:
             ap.error("--retry cannot be combined with --status or --dry-run")
@@ -399,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("no stopped notification matches this ID")
             del state["failures"][args.retry]
             _atomic_write(path, json.dumps(state, sort_keys=True) + "\n")
+            if _WAKE_UUID_RE.fullmatch(args.retry):
+                mark_notify_wake_rearmed(root / "dispatch.sqlite3", args.retry)
         finally:
             os.close(lock_fd)
         return 0
@@ -406,7 +522,17 @@ def main(argv: list[str] | None = None) -> int:
         state = load_state(paths["state"] / "state.json")
         now = time.time()
         unread, _, _ = scan(paths["inbox"], new_state(), cfg, now)
-        decision = plan(unread, state, cfg, now, inbox=paths["inbox"])
+        layout = _layout_for_paths(paths, cfg)
+        classifier = build_codex_classifier(layout)
+        decision = plan(
+            unread,
+            state,
+            cfg,
+            now,
+            inbox=paths["inbox"],
+            codex_classifier=classifier,
+            codex_policy=resolve_codex_policy(layout),
+        )
         boxes = sorted(
             f"{r.name}:{b.name}" for r in paths["inbox"].iterdir() if r.is_dir() for b in r.iterdir() if b.is_dir()
         ) if paths["inbox"].is_dir() else []
@@ -418,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
                           "webhook_configured": bool(cfg["webhook_url"]), "grok_due": grok_due,
                           "excluded_by_grok_names": decision["excluded_by_grok_names"],
                           "excluded_by_active_events": decision["excluded_by_active_events"],
+                          "excluded_by_codex_guard": decision["excluded_by_codex_guard"],
                           "failures": state["failures"], "tracked": len(state["notified"]), "done": len(state["done"])}, indent=1))
         return 0
     summary = run_cycle(paths, cfg, Effects(cfg), dry_run=args.dry_run)

@@ -15,14 +15,10 @@ import threading
 import time
 import uuid
 
-try:
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-except ModuleNotFoundError:
-    InvalidSignature = Exception
-    Ed25519PublicKey = None
+from typing import Any
 
 from fulcrum.broker_events import BrokerEventsBridge
+from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
 from fulcrum.core.identity import _classify_process, _proc_info_linux
 from fulcrum.core.inbox import _write_envelope
 from fulcrum.storage import ensure_private_dir, write_private_text
@@ -40,6 +36,18 @@ from fulcrum.bus import (
     verify_delivery,
 )
 from fulcrum.wake import WakeQueue
+
+InvalidSignature: type[BaseException]
+Ed25519PublicKey: Any
+try:
+    from cryptography.exceptions import InvalidSignature as _CryptoInvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as _CryptoEd25519PublicKey
+
+    InvalidSignature = _CryptoInvalidSignature
+    Ed25519PublicKey = _CryptoEd25519PublicKey
+except ModuleNotFoundError:
+    InvalidSignature = Exception
+    Ed25519PublicKey = None
 
 MAX = 65536
 
@@ -109,14 +117,20 @@ def verify(peers, runtime, challenge, packet):
 
 
 class Router:
-    def __init__(self, bus):
+    def __init__(self, bus, *, codex_classifier=None, codex_policy=None, remote_submitter_ready=None):
         _require_cryptography()
         self.bus = bus
         self.lock = threading.Lock()
         self.traffic = collections.defaultdict(collections.deque)
         self.state = bus.root / "routing.json"
-        self.wakes = WakeQueue(bus)
-        self.events = BrokerEventsBridge(bus)
+        self.codex_classifier = codex_classifier
+        self.codex_policy = (
+            ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+            if codex_policy is not None
+            else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        )
+        self.wakes = WakeQueue(bus, codex_classifier=codex_classifier, codex_policy=self.codex_policy)
+        self.events = BrokerEventsBridge(bus, codex_classifier=codex_classifier, codex_policy=self.codex_policy, remote_submitter_ready=remote_submitter_ready)
 
     def _sync_reply_hop(self, corr, hop, now):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}
@@ -128,37 +142,48 @@ class Router:
             state[corr] = thread
             write_private_text(self.state, json.dumps(state))
 
-    def _dispatch_wake(self, addr, target, corr, result):
+    def _dispatch_wake(self, addr, target, corr, result, *, decisions=None):
         if result["notification_policy"] == "wake":
             message_id = result["delivered"][target]
-            try:
-                mode = self.events.route_mode(target)
-            except sqlite3.Error:
-                result["notification"] = "events-error"
-                result["wake_status"] = "events-error"
-                return result
-            if mode == "active":
+            if decisions is not None and target in decisions:
+                decision = decisions[target]
+            else:
+                try:
+                    decision = self.events.resolve_wake_decision(target, message_id)
+                except sqlite3.Error:
+                    result["notification"] = "events-error"
+                    result["wake_status"] = "events-error"
+                    return result
+            if decision is None:
+                result["notification"] = "inbox"
+            elif decision.guard_reason in ("durable_no_submitter", "events-handled") or decision.codex_kind == "ambiguous":
+                result["notification"] = "inbox"
+                result["wake_status"] = decision.guard_reason
+            elif decision.codex_kind == "unknown" and decision.guard_reason is not None:
+                result["notification"] = "inbox"
+                result["wake_status"] = decision.guard_reason
+            elif decision.mode == "active":
                 result["notification"] = "events-queued"
                 result["wake_status"] = "events-active"
+            elif decision.guard_reason is not None:
+                result["notification"] = "inbox"
+                result["wake_status"] = decision.guard_reason
             elif broker_wake_target(target):
-                status, _ = self.wakes.attempt(target, message_id)
+                try:
+                    status, _ = self.wakes.attempt(
+                        target,
+                        message_id,
+                        _trusted_local=(decision.route == "codex_local" and decision.codex_kind == "local"),
+                    )
+                except sqlite3.Error:
+                    result["notification"] = "events-error"
+                    result["wake_status"] = "events-error"
+                    return result
                 result["notification"] = status if status in {"forwarded", "queue-accepted"} else "inbox"
                 result["wake_status"] = status
             else:
                 result["notification"] = "inbox"
-            print(
-                json.dumps(
-                    dict(
-                        event="wake_dispatch",
-                        sender=addr,
-                        to=target,
-                        message_id=message_id,
-                        correlation=corr,
-                        notification=result["notification"],
-                    )
-                ),
-                flush=True,
-            )
+            print(json.dumps(dict(event="wake_dispatch", sender=addr, to=target, message_id=message_id, correlation=corr, notification=result["notification"])), flush=True)
         return result
 
     def _validate_external(self, addr, cmd, signer):
@@ -329,21 +354,15 @@ class Router:
                 notification_policy=frame["notification_policy"],
                 hop=frame["hop"],
             )
-            self.events.on_delivery(
-                addr,
-                target,
-                frame["message_id"],
-                corr,
-                frame["hop"],
-                frame["created_at_epoch"],
-                frame["expires_at_epoch"],
+            decision = self.events.on_delivery(
+                addr, target, frame["message_id"], corr, frame["hop"],
+                frame["created_at_epoch"], frame["expires_at_epoch"],
                 notification_policy=frame["notification_policy"],
-                is_reply=(parent is not None),
-                parent_id=(parent["message_id"] if parent else None),
-                body=cmd["body"],
+                is_reply=(parent is not None), parent_id=(parent["message_id"] if parent else None), body=cmd["body"],
             )
+            decisions = {target: decision}
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
-        return self._dispatch_wake(addr, target, corr, result)
+        return self._dispatch_wake(addr, target, corr, result, decisions=decisions)
 
     def route(self, addr, cmd, *, signer=None):
         if isinstance(cmd, dict) and addr == MEWIE and cmd.get("action") in ("ack", "send", "reply"):
@@ -471,22 +490,15 @@ class Router:
             write_private_text(self.state, json.dumps(state))
             window.extend([now] * count)
             result["hop"] = thread["hop"]
+            decisions = {}
             for rec, mid in result["delivered"].items():
-                self.events.on_delivery(
-                    addr,
-                    rec,
-                    mid,
-                    corr,
-                    result["hop"],
-                    now,
-                    now + ttl,
+                decisions[rec] = self.events.on_delivery(
+                    addr, rec, mid, corr, result["hop"], now, now + ttl,
                     notification_policy=result["notification_policy"],
-                    is_reply=(parent is not None),
-                    parent_id=(parent["message_id"] if parent else None),
-                    body=cmd["body"],
+                    is_reply=(parent is not None), parent_id=(parent["message_id"] if parent else None), body=cmd["body"],
                 )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
-        return self._dispatch_wake(addr, target, corr, result)
+        return self._dispatch_wake(addr, target, corr, result, decisions=decisions)
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -538,7 +550,8 @@ def main():
             else:
                 sys.exit("Already running")
     with Server(str(socket_path), Handler) as server:
-        server.router = Router(bus)
+        classifier = build_codex_classifier(bus.layout)
+        server.router = Router(bus, codex_classifier=classifier, codex_policy=resolve_codex_policy(bus.layout))
         stop = threading.Event()
         worker = threading.Thread(target=server.router.wakes.run, args=(stop,), daemon=True)
         from fulcrum.mewie import SOCKET as MEWIE_SOCKET, start_listener

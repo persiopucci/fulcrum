@@ -11,10 +11,32 @@ import threading
 import time
 from time import monotonic as _monotonic
 
-from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
+from fulcrum.broker_events import (
+    event_handled_message_ids_ro,
+    read_route_modes_ro,
+    route_for_runtime_address,
+)
+from fulcrum.codex_guard import (
+    CODEX_GUARD_REASONS,
+    FROZEN_CODEX_REASONS,
+    MAX_WAKE_ATTEMPTS,
+    classify_codex_target,
+    freeze_codex_conflict_db,
+    persisted_codex_routes_ro,
+    read_wake_dispatch_state,
+    write_validated_wake_state,
+)
+from fulcrum.codex_host import resolve_codex_policy
+from fulcrum.codex_ownership import (
+    LEGACY_LEASE_INFLIGHT,
+    acquire_legacy_wake_reservation,
+    finalize_legacy_wake_reservation,
+    mark_legacy_wake_rearmed,
+    read_legacy_lease_owner_ro,
+)
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
 from fulcrum.codex_queue import queue_notice
-from fulcrum.storage import StorageLayout, write_private_text
+from fulcrum.storage import StorageLayout
 
 RETRY_DELAYS = (15, 60)
 ACK_WARNING_SECONDS = 120
@@ -94,9 +116,15 @@ def dispatch_codex(target, sender, message_id):
 
 
 class WakeQueue:
-    def __init__(self, bus, dispatch=None):
+    def __init__(self, bus, dispatch=None, *, codex_classifier=None, codex_policy=None):
         self.bus = bus
         self.dispatch = dispatch or self.dispatch_notice
+        self.codex_classifier = codex_classifier
+        self.codex_policy = (
+            ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
+            if codex_policy is not None
+            else ("strict" if codex_classifier is not None else resolve_codex_policy(bus.layout))
+        )
         self.codex_slot = threading.Lock()
         self.path = bus.root / "wake-dispatch.json"
         self.active = set()
@@ -148,13 +176,62 @@ class WakeQueue:
         finally:
             self.codex_slot.release()
 
-    def state(self):
-        if self.path.exists():
-            return json.loads(self.path.read_text())
-        return {}
+    def _read_valid_state(self):
+        return read_wake_dispatch_state(self.path)
 
-    def attempt(self, target, message_id):
+    def state(self):
+        data = self._read_valid_state()
+        if data is None:
+            raise ValueError("Corrupt wake dispatch state")
+        return data
+
+    def attempt(self, target: str, message_id: str, *, _trusted_local: bool = False) -> tuple[str, bool]:
         """Claim a signed unread message before any external dispatch attempt."""
+        dispatch_db = self.bus.root / "dispatch.sqlite3"
+        if self._read_valid_state() is None:
+            if target.startswith("codex:"):
+                freeze_codex_conflict_db(dispatch_db, message_id, target)
+                return "codex_target_ambiguous", False
+            return "wake-state-error", False
+        route_modes = read_route_modes_ro(dispatch_db)
+        kind: str | None = "local" if _trusted_local else None
+        if target.startswith("codex:"):
+            persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
+            if persisted is not None and persisted[2] in ("codex_target_unknown", "codex_target_ambiguous"):
+                return persisted[2], False
+            if not _trusted_local:
+                kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+                if kind != "unknown":
+                    c_route = "codex_local" if kind == "local" else "codex_remote"
+                    if persisted is not None and persisted[0] != c_route:
+                        freeze_codex_conflict_db(dispatch_db, message_id, target)
+                        return "codex_target_ambiguous", False
+                    if kind != "local":
+                        return CODEX_GUARD_REASONS[kind], False
+                else:
+                    if persisted is not None and (persisted[0] != "codex_local" or persisted[2] in FROZEN_CODEX_REASONS):
+                        return (persisted[2] if persisted[2] in FROZEN_CODEX_REASONS else "codex_target_unknown"), False
+                    if not (
+                        self.codex_policy == "transition_observe"
+                        and route_modes.get("codex_local", "legacy") in ("legacy", "observe")
+                    ):
+                        return "codex_target_unknown", False
+            elif persisted is not None and persisted[0] != "codex_local":
+                freeze_codex_conflict_db(dispatch_db, message_id, target)
+                return "codex_target_ambiguous", False
+            if persisted is not None and persisted[2] == "durable_no_submitter":
+                return "durable_no_submitter", False
+            if route_modes.get("codex_local") == "active":
+                return "events-active", False
+        else:
+            try:
+                r_name = route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+                if route_modes.get(r_name) == "active":
+                    return "events-active", False
+            except ValueError:
+                pass
+        if message_id in event_handled_message_ids_ro(dispatch_db, [message_id]):
+            return "events-handled", False
         with self.bus.layout.transaction(self.bus.root):
             if target not in self.bus.peers():
                 return "revoked", False
@@ -169,14 +246,48 @@ class WakeQueue:
             entry = state.get(message_id)
             if entry and (entry["status"] != "retry" or entry["due"] > now):
                 return entry["status"], False
+            if entry and int(entry["attempts"]) >= MAX_WAKE_ATTEMPTS:
+                entry.update(status="exhausted", finished_at=now, adapter_outcome="max_attempts")
+                state[message_id] = entry
+                write_validated_wake_state(self.path, state)
+                finalize_legacy_wake_reservation(dispatch_db, message_id, target, "exhausted", now=now)
+                return "exhausted", False
             attempts = entry["attempts"] + 1 if entry else 1
+            allow_due_retry = bool(entry and entry["status"] == "retry" and entry["due"] <= now)
             receipt = dict(
                 status="uncertain", attempts=attempts, expires=msg["expires_at_epoch"], attempted_at=now,
                 rearmed=entry.get("rearmed", False) if entry else False,
                 to=target, sender=msg["from"]["address"], correlation=msg["correlation_id"],
             )
             state[message_id] = receipt
-            write_private_text(self.path, json.dumps(state))
+            if target.startswith("codex:"):
+                expected_route = "codex_local"
+            else:
+                try:
+                    expected_route = route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+                except ValueError:
+                    expected_route = ""
+            if expected_route:
+                res_status, reserved = acquire_legacy_wake_reservation(
+                    dispatch_db,
+                    message_id=message_id,
+                    recipient=target,
+                    expected_route=expected_route,
+                    sender=msg["from"]["address"],
+                    correlation_id=msg["correlation_id"],
+                    hop=int(msg.get("hop") or 1),
+                    created_at_epoch=float(msg.get("created_at_epoch") or now),
+                    expires_at_epoch=float(msg["expires_at_epoch"]),
+                    attempts=attempts,
+                    now=now,
+                    allow_due_retry=allow_due_retry,
+                    should_freeze_route_conflict=bool(_trusted_local or kind == "local"),
+                    on_reserved_write=lambda: write_validated_wake_state(self.path, state),
+                )
+                if not reserved:
+                    return res_status, False
+            else:
+                write_validated_wake_state(self.path, state)
             self.active.add(message_id)
 
         try:
@@ -213,7 +324,14 @@ class WakeQueue:
         with self.bus.layout.transaction(self.bus.root):
             state = self.state()
             state[message_id] = receipt
-            write_private_text(self.path, json.dumps(state))
+            write_validated_wake_state(self.path, state)
+            finalize_legacy_wake_reservation(
+                self.bus.root / "dispatch.sqlite3",
+                message_id,
+                receipt["to"],
+                receipt["status"],
+                now=receipt["finished_at"],
+            )
         print(json.dumps(dict(event="broker_wake", message_id=message_id, **receipt)), flush=True)
         return receipt["status"], True
 
@@ -228,18 +346,65 @@ class WakeQueue:
         ):
             raise ValueError("No stopped wake eligible for rearming")
         target = entry["to"]
+        dispatch_db = self.bus.root / "dispatch.sqlite3"
+        route_modes = read_route_modes_ro(dispatch_db)
+        if target.startswith("codex:"):
+            persisted = persisted_codex_routes_ro(dispatch_db, [message_id]).get((message_id, target))
+            if persisted is not None and persisted[2] in ("codex_target_unknown", "codex_target_ambiguous"):
+                raise ValueError("No stopped wake eligible for rearming")
+            if persisted is not None and persisted[0] != "codex_local":
+                freeze_codex_conflict_db(dispatch_db, message_id, target)
+                raise ValueError("No stopped wake eligible for rearming")
+            kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+            allow_trans_unknown = (
+                kind == "unknown"
+                and self.codex_policy == "transition_observe"
+                and route_modes.get("codex_local", "legacy") in ("legacy", "observe")
+            )
+            if kind != "local" and not allow_trans_unknown:
+                if kind in ("durable", "ambiguous"):
+                    freeze_codex_conflict_db(dispatch_db, message_id, target)
+                raise ValueError("No stopped wake eligible for rearming")
+            if persisted is not None and persisted[2] == "durable_no_submitter":
+                raise ValueError("No stopped wake eligible for rearming")
+        if message_id in event_handled_message_ids_ro(dispatch_db, [message_id]):
+            raise ValueError("No stopped wake eligible for rearming")
+        r_name = ""
+        try:
+            r_name = (
+                "codex_local"
+                if target.startswith("codex:")
+                else route_for_runtime_address(target, gemini_root=self.bus.layout.home / ".gemini")
+            )
+            if route_modes.get(r_name) == "active":
+                raise ValueError("No stopped wake eligible for rearming")
+        except ValueError as exc:
+            if str(exc) == "No stopped wake eligible for rearming":
+                raise
         messages = self.bus.read(target, message_id=message_id) if target in self.bus.peers() else []
         if (
             not messages or messages[0].get("wake_owner") != "broker"
             or self.bus.acknowledgment(target, target, message_id)
         ):
             raise ValueError("The original message is no longer pending")
+        if read_legacy_lease_owner_ro(dispatch_db, message_id, target) == LEGACY_LEASE_INFLIGHT:
+            raise ValueError("No stopped wake eligible for rearming")
         entry.update(status="retry", due=time.time(), attempts=0, rearmed=True)
-        write_private_text(self.path, json.dumps(state))
+        if not mark_legacy_wake_rearmed(
+            dispatch_db,
+            message_id,
+            target,
+            expected_route=r_name if r_name else None,
+            on_rearmed_write=lambda: write_validated_wake_state(self.path, state),
+        ):
+            raise ValueError("No stopped wake eligible for rearming")
         print(json.dumps(dict(event="broker_wake_rearmed", message_id=message_id, sender=sender)), flush=True)
         return {"message_id": message_id, "status": "retry"}
 
-    def recover(self):
+    def recover(self) -> None:
+        if self._read_valid_state() is None:
+            print(json.dumps(dict(event="broker_wake_recovery_error", error="CorruptWakeState")), flush=True)
+            return
         now = time.time()
         with self.bus.layout.transaction(self.bus.root):
             state = self.state()
@@ -249,7 +414,10 @@ class WakeQueue:
             for mid, entry in live.items():
                 if entry["status"] not in {"forwarded", "queue-accepted"} or "ack_checked_at" in entry:
                     continue
-                if now - entry["finished_at"] < ACK_WARNING_SECONDS:
+                finished_at = entry.get("finished_at")
+                if not isinstance(finished_at, (int, float)) or isinstance(finished_at, bool):
+                    continue
+                if now - finished_at < ACK_WARNING_SECONDS:
                     continue
                 if not self.bus.acknowledgment(entry["sender"], entry["to"], mid):
                     entry["unconfirmed_at"] = now
@@ -257,7 +425,7 @@ class WakeQueue:
                 entry["ack_checked_at"] = now
                 changed = True
             if changed:
-                write_private_text(self.path, json.dumps(live))
+                write_validated_wake_state(self.path, live)
             for mid in overdue:
                 print(json.dumps(dict(event="broker_wake_unconfirmed", message_id=mid)), flush=True)
         dispatched = 0
@@ -286,11 +454,16 @@ class WakeQueue:
         for target in sorted(peers):
             if not broker_wake_target(target):
                 continue
-            try:
-                if route_modes.get(route_for_runtime_address(target, gemini_root=gemini_root)) == "active":
-                    continue
-            except ValueError:
-                pass
+            is_codex = target.startswith("codex:")
+            if not is_codex:
+                try:
+                    resolved_route = route_for_runtime_address(target, gemini_root=gemini_root)
+                    if route_modes.get(resolved_route) == "active":
+                        continue
+                except ValueError:
+                    pass
+            elif self.codex_classifier is None and route_modes.get("codex_local") == "active":
+                continue
             has_retry = target in retry_targets
             box_fp = self._box_fingerprint(target)
             if not has_retry and box_fp is not None:
@@ -318,17 +491,54 @@ class WakeQueue:
                     )
                     messages = self.bus.read(target, _peers=cur_peers) if use_peers_arg else self.bus.read(target)
                 handled = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in messages])
-                pending_left = False
-                for msg in messages:
-                    if msg["message_id"] in handled:
+                broker_msgs = [msg for msg in messages if msg.get("wake_owner") == "broker"]
+                guarded_skipped = False
+                kind: str | None = None
+                if is_codex and broker_msgs:
+                    persisted_map = persisted_codex_routes_ro(dispatch_db, [m["message_id"] for m in broker_msgs])
+                    kind = classify_codex_target(target, codex_classifier=self.codex_classifier)
+                    allow_trans_unknown = (
+                        kind == "unknown"
+                        and self.codex_policy == "transition_observe"
+                        and route_modes.get("codex_local", "legacy") in ("legacy", "observe")
+                    )
+                    if kind != "unknown":
+                        c_route = "codex_local" if kind == "local" else "codex_remote"
+                        for msg in broker_msgs:
+                            p_entry = persisted_map.get((msg["message_id"], target))
+                            if p_entry is not None and p_entry[0] != c_route and (
+                                p_entry[1] in ("persisted", "queued")
+                                and p_entry[2] in ("", "pre_send_failed", "unavailable", "legacy_owned", "durable_no_submitter", "codex_target_unknown")
+                            ):
+                                freeze_codex_conflict_db(dispatch_db, msg["message_id"], target)
+                    if (kind != "local" and not allow_trans_unknown) or route_modes.get("codex_local") == "active":
+                        self._settled_box_cache.pop(target, None)
                         continue
-                    if msg.get("wake_owner") == "broker":
-                        status, attempted = self.attempt(target, msg["message_id"])
-                        dispatched += attempted
-                        if status == "retry":
-                            pending_left = True
-                        if dispatched >= 8:
-                            return
+                    pending_msgs = [msg for msg in broker_msgs if msg["message_id"] not in handled]
+                    runnable_msgs = [
+                        msg
+                        for msg in pending_msgs
+                        if (p := persisted_map.get((msg["message_id"], target))) is None
+                        or (p[0] == "codex_local" and p[2] not in ("codex_target_unknown", "codex_target_ambiguous", "durable_no_submitter"))
+                    ]
+                    guarded_skipped = len(runnable_msgs) != len(pending_msgs)
+                else:
+                    pending_msgs = [msg for msg in broker_msgs if msg["message_id"] not in handled]
+                    runnable_msgs = pending_msgs
+                if not pending_msgs:
+                    if not has_retry and box_fp is not None:
+                        self._put_settled_box(target, (cur_digest, box_fp, _monotonic()))
+                    else:
+                        self._settled_box_cache.pop(target, None)
+                    continue
+                pending_left = guarded_skipped
+                for msg in runnable_msgs:
+                    status, attempted = self.attempt(target, msg["message_id"], _trusted_local=(is_codex and kind == "local"))
+                    dispatched += attempted
+                    if status == "retry":
+                        pending_left = True
+                    if dispatched >= 8:
+                        return
                 if not pending_left and not has_retry and box_fp is not None:
                     self._put_settled_box(target, (cur_digest, box_fp, _monotonic()))
                 else:

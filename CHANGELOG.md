@@ -1,3 +1,9 @@
+# Fulcrum 0.4.4
+
+- Integrate fail-closed Codex host metadata classification (`fulcrum.codex_host.build_codex_classifier`) across broker, event worker, and notifier with explicit policy selection (`transition_observe` default preserving legacy/observe local wakes without labeling `unknown` as `local`, vs `strict` via `FULCRUM_CODEX_POLICY` or `codex-policy.json`).
+- Unify persistent `(message_id, recipient, event_type='wake')` ownership across `WakeQueue`, `EventDispatcher`, and initial signed `bus.v1` `fulcrum-notify` wakes (`codex_ownership.py`, `codex_cutover.py`), enforcing atomic conflict resolution on persistence, canonical `bus-v1/dispatch.sqlite3` validation, recursive duplicate-key rejection and digest binding on `wake-dispatch.json`, pre-increment `attempts` capping, fresh unowned promotion reconciliation, and pre-effect expiry/revocation/state revalidation.
+- Extract dispatch metrics aggregation into `src/fulcrum/events_metrics.py` so every touched module stays below 600 lines and resolve optional `cryptography` typing cleanly in `src/fulcrum/broker.py`.
+
 # Fulcrum 0.4.3
 
 - Expose `unconfirmed_accepted_count` in `query_metrics_snapshot()`, `EventDispatcher.metrics_snapshot()`, and `fulcrum events dispatch-metrics` (`src/fulcrum/events_store.py`, `tests/test_v043_unconfirmed_metrics.py`) to count unexpired `adapter_accepted` rows older than `120s` within a consistent read-only SQLite snapshot.
