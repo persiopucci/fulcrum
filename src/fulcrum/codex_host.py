@@ -65,44 +65,67 @@ class CodexHostRecord:
     durable_proof: bool
 
 
+def _read_policy_file_status(layout: StorageLayout | None) -> tuple[CodexPolicy | None, str | None]:
+    if layout is None:
+        return None, None
+    cfg_path = layout.config_dir / "codex-policy.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "codex_policy_invalid"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "codex_policy_invalid"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_POLICY_BYTES + 1)
+    except OSError:
+        return None, "codex_policy_invalid"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_POLICY_BYTES:
+        return None, "codex_policy_invalid"
+    try:
+        parsed = _strict_loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
+        return None, "codex_policy_invalid"
+    if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"codex_policy"}:
+        return None, "codex_policy_invalid"
+    val = parsed.get("codex_policy")
+    if isinstance(val, str) and val in VALID_CODEX_POLICIES:
+        return val, None  # type: ignore[return-value]
+    return None, "codex_policy_invalid"
+
+
+def inspect_codex_policy_status(layout: StorageLayout | None = None) -> tuple[CodexPolicy, str | None]:
+    """Return (effective_policy, policy_issue) distinguishing explicit strict vs error fallback."""
+    env_present = "FULCRUM_CODEX_POLICY" in os.environ
+    env_val: CodexPolicy | None = None
+    if env_present:
+        stripped = os.environ["FULCRUM_CODEX_POLICY"].strip()
+        if not stripped or stripped not in VALID_CODEX_POLICIES:
+            return "strict", "codex_policy_invalid"
+        env_val = stripped  # type: ignore[assignment]
+    file_val, file_issue = _read_policy_file_status(layout)
+    if file_issue is not None:
+        return "strict", file_issue
+    if env_val is not None and file_val is not None and env_val != file_val:
+        return "strict", "codex_policy_conflict"
+    if env_val is not None:
+        return env_val, None
+    if file_val is not None:
+        return file_val, None
+    return "transition_observe", None
+
+
 def resolve_codex_policy(layout: StorageLayout | None = None) -> CodexPolicy:
     """Resolve explicit Codex classification policy (transition_observe default in v0.4.4, strict opt-in)."""
-    env_val = os.environ.get("FULCRUM_CODEX_POLICY", "").strip()
-    if env_val:
-        return env_val if env_val in VALID_CODEX_POLICIES else "strict"  # type: ignore[return-value]
-    if layout is not None:
-        cfg_path = layout.config_dir / "codex-policy.json"
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(cfg_path, flags)
-        except FileNotFoundError:
-            return "transition_observe"
-        except OSError:
-            return "strict"
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return "strict"
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                raw = fh.read(_MAX_POLICY_BYTES + 1)
-        except OSError:
-            return "strict"
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if len(raw) > _MAX_POLICY_BYTES:
-            return "strict"
-        try:
-            parsed = _strict_loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeError, RecursionError):
-            return "strict"
-        if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"codex_policy"}:
-            return "strict"
-        val = parsed.get("codex_policy")
-        if isinstance(val, str) and val in VALID_CODEX_POLICIES:
-            return val  # type: ignore[return-value]
-        return "strict"
-    return "transition_observe"
+    policy, _issue = inspect_codex_policy_status(layout)
+    return policy
 
 
 def resolve_local_host_id(layout: StorageLayout | None = None) -> str:
@@ -281,23 +304,23 @@ def _classify_payload(
     approved_origins: frozenset[str],
     expected_local_host_id: str | None,
     now: float,
-) -> tuple[CodexTargetKind, str | None, float | None]:
+) -> tuple[CodexTargetKind, str | None, float | None, float | None]:
     try:
         decoded = _decode_payload(payload, max_bytes=max_bytes)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
-        return "ambiguous", "invalid_payload", None
+        return "ambiguous", "invalid_payload", None, None
     if not isinstance(decoded, Mapping):
-        return "ambiguous", "invalid_payload", None
+        return "ambiguous", "invalid_payload", None, None
 
     raw_records: list[object]
     if "records" in decoded:
         if not (set(decoded.keys()) <= _ALLOWED_ENVELOPE_KEYS) or decoded.get("schema") != CODEX_HOST_SCHEMA:
-            return "ambiguous", "invalid_payload", None
+            return "ambiguous", "invalid_payload", None, None
         items = decoded.get("records")
         if not isinstance(items, list):
-            return "ambiguous", "invalid_payload", None
+            return "ambiguous", "invalid_payload", None, None
         if not items:
-            return "unknown", None, None
+            return "unknown", None, None, None
         raw_records = items
     else:
         raw_records = [decoded]
@@ -311,38 +334,42 @@ def _classify_payload(
             now=now,
         )
         if rec is None:
-            return "ambiguous", "invalid_payload", None
+            return "ambiguous", "invalid_payload", None, None
         parsed_records.append(rec)
 
     fresh_positive: set[CodexTargetKind] = set()
     fresh_host_ids_by_kind: dict[CodexTargetKind, set[str]] = {}
+    fresh_obs_by_kind: dict[CodexTargetKind, float] = {}
     saw_stale = False
     latest_obs: float | None = None
     for rec in parsed_records:
-        if latest_obs is None or rec.observed_at_epoch > latest_obs:
-            latest_obs = rec.observed_at_epoch
         kind, is_stale = _evaluate_record(
             rec,
             now=now,
             max_age_s=max_age_s,
             expected_local_host_id=expected_local_host_id,
         )
+        if kind == "ambiguous":
+            return "ambiguous", "invalid_payload", None, None
         if is_stale:
             saw_stale = True
-        if kind == "ambiguous":
-            return "ambiguous", "invalid_payload", latest_obs
+        if latest_obs is None or rec.observed_at_epoch > latest_obs:
+            latest_obs = rec.observed_at_epoch
         if kind in ("local", "durable"):
             fresh_positive.add(kind)
             fresh_host_ids_by_kind.setdefault(kind, set()).add(rec.host_id)
+            prev = fresh_obs_by_kind.get(kind)
+            if prev is None or rec.observed_at_epoch > prev:
+                fresh_obs_by_kind[kind] = rec.observed_at_epoch
 
     if len(fresh_positive) > 1:
-        return "ambiguous", None, latest_obs
+        return "ambiguous", None, None, None
     if len(fresh_positive) == 1:
         chosen = next(iter(fresh_positive))
         if len(fresh_host_ids_by_kind.get(chosen, set())) > 1:
-            return "ambiguous", None, latest_obs
-        return chosen, ("stale_observation" if saw_stale else None), latest_obs
-    return "unknown", ("stale_observation" if saw_stale else None), latest_obs
+            return "ambiguous", None, None, None
+        return chosen, ("stale_observation" if saw_stale else None), latest_obs, fresh_obs_by_kind.get(chosen)
+    return "unknown", ("stale_observation" if saw_stale else None), latest_obs, None
 
 
 _MAX_INFLIGHT_PROBES = 4
@@ -394,84 +421,131 @@ class _BoundedSourceRunner:
         return True, payload, err
 
 
+_VALID_TARGET_KINDS: frozenset[str] = frozenset({"local", "durable", "unknown", "ambiguous"})
+_VALID_FAILURE_KEYS: frozenset[str] = frozenset(
+    {"no_source", "timeout_or_pool", "source_unavailable", "source_error", "invalid_payload", "stale_observation"}
+)
+
+
 class CodexClassifierTelemetry:
     """Thread-safe aggregate classifier telemetry without personal or session identifiers."""
 
     def __init__(self, *, max_samples: int = 256) -> None:
         self._lock = threading.Lock()
-        self._coverage: dict[str, int] = {"local": 0, "durable": 0, "unknown": 0, "ambiguous": 0}
-        self._failures: dict[str, int] = {
-            "no_source": 0,
-            "timeout_or_pool": 0,
-            "source_unavailable": 0,
-            "source_error": 0,
-            "invalid_payload": 0,
-            "stale_observation": 0,
-        }
+        self._coverage: dict[str, int] = {k: 0 for k in ("local", "durable", "unknown", "ambiguous")}
+        self._failures: dict[str, int] = {k: 0 for k in sorted(_VALID_FAILURE_KEYS)}
         self._latencies_ms: deque[float] = deque(maxlen=max(1, int(max_samples)))
         self._last_observed_at_epoch: float | None = None
+        self._last_valid_proof_at_epoch: float | None = None
 
-    def record(
-        self,
-        kind: CodexTargetKind,
-        *,
-        failure: str | None = None,
-        latency_ms: float | None = None,
-        observed_at_epoch: float | None = None,
-    ) -> None:
+    def record(self, kind: CodexTargetKind, *, failure: str | None = None, latency_ms: float | None = None, observed_at_epoch: float | None = None, valid_proof_at_epoch: float | None = None) -> None:
+        safe_kind = kind if kind in _VALID_TARGET_KINDS else "ambiguous"
+        safe_failure = None if failure is None else (failure if failure in _VALID_FAILURE_KEYS else "source_error")
         with self._lock:
-            self._coverage[kind] = self._coverage.get(kind, 0) + 1
-            if failure is not None:
-                self._failures[failure] = self._failures.get(failure, 0) + 1
+            self._coverage[safe_kind] += 1
+            if safe_failure is not None:
+                self._failures[safe_failure] += 1
             if latency_ms is not None and math.isfinite(latency_ms) and latency_ms >= 0.0:
                 self._latencies_ms.append(latency_ms)
-            if observed_at_epoch is not None and math.isfinite(observed_at_epoch) and observed_at_epoch > 0.0:
-                if self._last_observed_at_epoch is None or observed_at_epoch > self._last_observed_at_epoch:
-                    self._last_observed_at_epoch = observed_at_epoch
+            if observed_at_epoch is not None and math.isfinite(observed_at_epoch) and observed_at_epoch > 0.0 and (self._last_observed_at_epoch is None or observed_at_epoch > self._last_observed_at_epoch):
+                self._last_observed_at_epoch = observed_at_epoch
+            if valid_proof_at_epoch is not None and math.isfinite(valid_proof_at_epoch) and valid_proof_at_epoch > 0.0 and (self._last_valid_proof_at_epoch is None or valid_proof_at_epoch > self._last_valid_proof_at_epoch):
+                self._last_valid_proof_at_epoch = valid_proof_at_epoch
 
     def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
         with self._lock:
-            samples = sorted(self._latencies_ms)
-            last_obs = self._last_observed_at_epoch
-            coverage = dict(self._coverage)
-            failures = dict(self._failures)
-        age_s: float | None = None
-        if last_obs is not None and math.isfinite(ts):
-            age_s = round(max(0.0, ts - last_obs), 3)
-        return {
-            "class_coverage": coverage,
-            "failures": failures,
-            "last_observation_age_s": age_s,
-            "probe_latency_ms": {
-                "samples": len(samples),
-                "p50": percentile(samples, 50),
-                "p95": percentile(samples, 95),
-            },
-        }
+            samples, last_obs, last_proof = sorted(self._latencies_ms), self._last_observed_at_epoch, self._last_valid_proof_at_epoch
+            coverage, failures = dict(self._coverage), dict(self._failures)
+        age_s = round(max(0.0, ts - last_obs), 3) if (last_obs is not None and math.isfinite(ts)) else None
+        proof_age_s = round(max(0.0, ts - last_proof), 3) if (last_proof is not None and math.isfinite(ts)) else None
+        return {"class_coverage": coverage, "failures": failures, "last_observation_age_s": age_s, "last_valid_proof_age_s": proof_age_s, "probe_latency_ms": {"samples": len(samples), "p50": percentile(samples, 50), "p95": percentile(samples, 95)}}
+
+
+@dataclass(frozen=True)
+class ProbeVerdict:
+    """Detailed single-target host classification verdict used by telemetry and two-phase cutover."""
+
+    kind: CodexTargetKind
+    failure: str | None
+    valid_obs_epoch: float | None
+    valid_proof_epoch: float | None
+    latency_ms: float | None
 
 
 class CodexClassifierFn(Protocol):
     def __call__(self, address: str) -> CodexTargetKind: ...
     def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: ...
+    def has_authoritative_source(self) -> bool: ...
+    def underlying_source(self) -> CodexHostSource | None: ...
 
 
 class _BoundCodexClassifier:
-    """Callable wrapper exposing aggregate telemetry_snapshot alongside classification."""
+    """Callable wrapper exposing aggregate telemetry and authoritative-source introspection."""
+    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None]) -> None:
+        self._fn, self._telemetry, self._source_getter = fn, telemetry, source_getter
+    def __call__(self, address: str) -> CodexTargetKind: return self._fn(address)
+    def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: return self._telemetry.snapshot(now=now)
+    def underlying_source(self) -> CodexHostSource | None: return self._source_getter()
+    def has_authoritative_source(self) -> bool: return callable(self._source_getter())
 
-    def __init__(
-        self,
-        fn: Callable[[str], CodexTargetKind],
-        telemetry: CodexClassifierTelemetry,
-    ) -> None:
-        self._fn = fn
-        self._telemetry = telemetry
 
-    def __call__(self, address: str) -> CodexTargetKind:
-        return self._fn(address)
-
-    def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
-        return self._telemetry.snapshot(now=now)
+def probe_codex_target_detailed(
+    layout: StorageLayout,
+    address: str,
+    *,
+    source: CodexHostSource | None = None,
+    timeout_s: float = 1.0,
+    max_age_s: float = 60.0,
+    max_bytes: int = 8192,
+    approved_origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS,
+    expected_local_host_id: str | None = None,
+    now_fn: Callable[[], float] = time.time,
+    runner: _BoundedSourceRunner | None = None,
+) -> ProbeVerdict:
+    """Probe one Codex target address fail-closed and return structured verdict + proof timestamp."""
+    if not isinstance(address, str) or not CANONICAL_CODEX_ADDR_RE.fullmatch(address):
+        return ProbeVerdict("ambiguous", "invalid_payload", None, None, None)
+    active_source = source if source is not None else resolve_approved_host_source(layout)
+    if active_source is None:
+        return ProbeVerdict("unknown", "no_source", None, None, None)
+    bounded_max_bytes = max(128, min(65536, int(max_bytes)))
+    bounded_max_age = max(0.0, float(max_age_s))
+    active_runner = runner if runner is not None else _BoundedSourceRunner(timeout_s)
+    t0_ns = time.perf_counter_ns()
+    completed, payload, exc = active_runner.call(active_source, address)
+    elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+    if not completed:
+        return ProbeVerdict("ambiguous", "timeout_or_pool", None, None, elapsed_ms)
+    if exc is not None:
+        if isinstance(exc, CodexHostUnavailableError):
+            return ProbeVerdict("unknown", "source_unavailable", None, None, elapsed_ms)
+        if isinstance(exc, TimeoutError):
+            return ProbeVerdict("ambiguous", "timeout_or_pool", None, None, elapsed_ms)
+        return ProbeVerdict("ambiguous", "source_error", None, None, elapsed_ms)
+    if payload is None:
+        return ProbeVerdict("unknown", None, None, None, elapsed_ms)
+    try:
+        now = float(now_fn())
+    except Exception:
+        return ProbeVerdict("ambiguous", "source_error", None, None, elapsed_ms)
+    if not math.isfinite(now):
+        return ProbeVerdict("ambiguous", "source_error", None, None, elapsed_ms)
+    trusted_host_id = (
+        expected_local_host_id.strip()
+        if isinstance(expected_local_host_id, str)
+        else resolve_local_host_id(layout)
+    )
+    kind, failure, valid_obs, valid_proof = _classify_payload(
+        payload,
+        address=address,
+        max_bytes=bounded_max_bytes,
+        max_age_s=bounded_max_age,
+        approved_origins=frozenset(approved_origins),
+        expected_local_host_id=trusted_host_id,
+        now=now,
+    )
+    return ProbeVerdict(kind, failure, valid_obs, valid_proof, elapsed_ms)
 
 
 def build_codex_classifier(
@@ -486,58 +560,16 @@ def build_codex_classifier(
     now_fn: Callable[[], float] = time.time,
 ) -> CodexClassifierFn:
     """Build a fail-closed read-only Codex target classifier for the given StorageLayout."""
-    bounded_max_bytes = max(128, min(65536, int(max_bytes)))
-    bounded_max_age = max(0.0, float(max_age_s))
     origins = frozenset(approved_origins)
     runner = _BoundedSourceRunner(timeout_s)
     telemetry = CodexClassifierTelemetry()
 
-    def _classify(address: str) -> CodexTargetKind:
-        if not isinstance(address, str) or not CANONICAL_CODEX_ADDR_RE.fullmatch(address):
-            telemetry.record("ambiguous", failure="invalid_payload")
-            return "ambiguous"
-        active_source = source if source is not None else resolve_approved_host_source(layout)
-        if active_source is None:
-            telemetry.record("unknown", failure="no_source")
-            return "unknown"
-        t0_ns = time.perf_counter_ns()
-        completed, payload, exc = runner.call(active_source, address)
-        elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-        if not completed:
-            telemetry.record("ambiguous", failure="timeout_or_pool", latency_ms=elapsed_ms)
-            return "ambiguous"
-        if exc is not None:
-            if isinstance(exc, CodexHostUnavailableError):
-                telemetry.record("unknown", failure="source_unavailable", latency_ms=elapsed_ms)
-                return "unknown"
-            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
-            return "ambiguous"
-        if payload is None:
-            telemetry.record("unknown", latency_ms=elapsed_ms)
-            return "unknown"
-        try:
-            now = float(now_fn())
-        except Exception:
-            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
-            return "ambiguous"
-        if not math.isfinite(now):
-            telemetry.record("ambiguous", failure="source_error", latency_ms=elapsed_ms)
-            return "ambiguous"
-        trusted_host_id = (
-            expected_local_host_id.strip()
-            if isinstance(expected_local_host_id, str)
-            else resolve_local_host_id(layout)
-        )
-        kind, failure, observed_at = _classify_payload(
-            payload,
-            address=address,
-            max_bytes=bounded_max_bytes,
-            max_age_s=bounded_max_age,
-            approved_origins=origins,
-            expected_local_host_id=trusted_host_id,
-            now=now,
-        )
-        telemetry.record(kind, failure=failure, latency_ms=elapsed_ms, observed_at_epoch=observed_at)
-        return kind
+    def _get_source() -> CodexHostSource | None:
+        return source if source is not None else resolve_approved_host_source(layout)
 
-    return _BoundCodexClassifier(_classify, telemetry)
+    def _classify(address: str) -> CodexTargetKind:
+        v = probe_codex_target_detailed(layout, address, source=source, timeout_s=timeout_s, max_age_s=max_age_s, max_bytes=max_bytes, approved_origins=origins, expected_local_host_id=expected_local_host_id, now_fn=now_fn, runner=runner)
+        telemetry.record(v.kind, failure=v.failure, latency_ms=v.latency_ms, observed_at_epoch=v.valid_obs_epoch, valid_proof_at_epoch=v.valid_proof_epoch)
+        return v.kind
+
+    return _BoundCodexClassifier(_classify, telemetry, _get_source)

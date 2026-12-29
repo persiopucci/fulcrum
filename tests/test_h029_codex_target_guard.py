@@ -29,6 +29,7 @@ from fulcrum.events_adapters import (
 from fulcrum.notify import new_state
 from fulcrum.notify_plan import DEFAULTS, plan
 from fulcrum.storage import StorageLayout
+from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.wake import WakeQueue
 
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
@@ -166,8 +167,8 @@ def test_nonlocal_codex_guarded_across_delivery_recovery_and_rollback(
         remote_endpoint=("https://127.0.0.1:9/authorized" if target in (UNKNOWN, AMBIGUOUS) else None),
     )
     try:
-        disp.set_route_mode("codex_local", mode)
-        disp.set_route_mode("codex_remote", mode)
+        seed_route_mode_sql(disp, "codex_local", mode)
+        seed_route_mode_sql(disp, "codex_remote", mode)
 
         # 1. Classification is authoritative and never routes non-local to codex_local.
         assert route_for_runtime_address(target, codex_classifier=_fixture_classifier) == expected_route
@@ -255,8 +256,8 @@ def test_coordinator_repro_conflicting_sequence_full_delivery_and_recovery(tmp_p
         # Recovery sees persisted codex_remote vs current local -> freezes ambiguous, zero calls.
         router.wakes.recover()
         disp.run_once(worker_id="w1")
-        disp.set_route_mode("codex_local", "active")
-        disp.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
+        seed_route_mode_sql(disp, "codex_remote", "active")
         disp.run_once(worker_id="w1")
         disp.revert_route("codex_remote")
         disp.revert_route("codex_local")
@@ -362,8 +363,8 @@ def test_standalone_dispatch_wake_and_active_worker_freeze_on_conflict(
             remote_endpoint="https://127.0.0.1:9/fake",
         )
         try:
-            disp2.set_route_mode("codex_local", "active")
-            disp2.set_route_mode("codex_remote", "active")
+            seed_route_mode_sql(disp2, "codex_local", "active")
+            seed_route_mode_sql(disp2, "codex_remote", "active")
             out2 = router2.route(
                 SENDER,
                 {"action": "send", "to": target, "body": "active flip", "correlation": f"corr-act-{target[-2:]}", "wake": True},
@@ -410,7 +411,7 @@ def test_authorized_durable_active_dispatches_remote_spy_once_and_never_local(tm
     )
     try:
         disp.set_route_mode("codex_local", "observe")
-        disp.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(disp, "codex_remote", "active")
         out = router.route(
             SENDER,
             {"action": "send", "to": DURABLE, "body": "auth remote", "correlation": "corr-rem-ok", "wake": True},
@@ -461,7 +462,7 @@ def test_provable_local_codex_dispatch_preserved_and_no_duplicate_on_rollback(tm
 
         # Active mode with uncertain/accepted outcome rolled back to legacy must NOT replay to WakeQueue.
         disp = router.events._dispatcher()
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         res2 = bus.send(SENDER, LOCAL, "hello active", "corr-local-2", ttl=3600, hop=1, broker_wake=True)
         mid2 = res2["delivered"][LOCAL]
         disp.persist_intent(
@@ -588,7 +589,7 @@ def test_defect1_rollback_and_concurrent_freeze_block_attempt_and_dispatch_wake(
     )
     try:
         # (a) active -> accepted -> revert -> direct attempt & standalone _dispatch_wake refuse replay.
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         out = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "once", "correlation": "c-d1a", "wake": True})
         mid = out["delivered"][LOCAL]
         assert disp.run_once(worker_id="w1") == 1
@@ -691,9 +692,11 @@ def test_valid_receipt_baseline_accepted(tmp_path: Path) -> None:
 )
 def test_defect2_corrupt_wake_state_fails_closed_without_crash(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     mode: str,
     corrupt_bytes: bytes,
 ) -> None:
+    monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
     bus = _setup_bus(tmp_path)
     local_calls: list[tuple[str, str]] = []
     remote_calls: list[tuple[str, str]] = []
@@ -713,8 +716,8 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(
         disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
     )
     try:
-        disp.set_route_mode("codex_local", mode)
-        disp.set_route_mode("codex_remote", mode)
+        seed_route_mode_sql(disp, "codex_local", mode)
+        seed_route_mode_sql(disp, "codex_remote", mode)
         wake_state.write_bytes(corrupt_bytes)
         if mode == "active":
             with pytest.raises(ValueError, match="corrupt"):
@@ -785,7 +788,7 @@ def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: P
         disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         disp.set_route_mode("codex_remote", "legacy")
         # Omit codex_classifier= so recover_signed_inbox inherits disp._codex_classifier.
         # mid_loc was already persisted atomically as legacy_owned by WakeQueue before dispatch.
@@ -861,7 +864,7 @@ def test_defect4_events_worker_freezes_legacy_codex_remote_conflict_before_wake_
         assert rec["route"] == "codex_remote"
         assert rec["state"] == "persisted"
         assert rec["outcome_reason"] == "codex_target_ambiguous"
-        disp.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(disp, "codex_remote", "active")
         disp.run_once(worker_id="w1")
         assert local_calls == []
         assert remote_calls == []

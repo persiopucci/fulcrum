@@ -12,6 +12,7 @@ from fulcrum.bus import Bus
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter, DispatchTarget
 from fulcrum.storage import StorageLayout
+from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.wake import WakeQueue
 
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
@@ -55,7 +56,7 @@ def test_regression_bug1_unverified_row_between_verify_and_reserve(tmp_path: Pat
         codex_classifier=lambda _addr: "durable",
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
         disp.set_route_mode("codex_remote", "legacy")
 
         inserted: dict[str, str] = {}
@@ -168,7 +169,7 @@ def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Pa
         def _t2() -> None:
             try:
                 entered_barrier.wait()
-                disp.set_route_mode("codex_local", "active")
+                disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
                 recover_signed_inbox(bus, disp, codex_classifier=clf)
                 outcomes["worker_ran"] = disp.run_once(worker_id="w1")
                 release_barrier.wait()
@@ -239,7 +240,7 @@ def test_regression_bug2_reverse_ordering_and_with_existing_row(tmp_path: Path) 
         def _t_promote() -> None:
             try:
                 entered.wait()
-                disp.set_route_mode("codex_local", "active")
+                disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
                 recover_signed_inbox(bus, disp, codex_classifier=clf)
                 disp.run_once(worker_id="w1")
                 release.wait()
@@ -300,7 +301,7 @@ from fulcrum.events import EventDispatcher
 from fulcrum.storage import StorageLayout
 bus = Bus(StorageLayout.resolve())
 disp = EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _a: "local")
-disp.set_route_mode("codex_local", "active")
+disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
 recover_signed_inbox(bus, disp)
 os._exit(7)
 """,
@@ -413,7 +414,7 @@ def test_events_worker_entrypoint_partial_injection_counterproof(tmp_path: Path,
 
     monkeypatch.setattr(events_worker, "build_live_adapters", _wrapped_adapters)
     disp_init = EventDispatcher(bus.root / "dispatch.sqlite3")
-    disp_init.set_route_mode("codex_local", "active")
+    seed_route_mode_sql(disp_init, "codex_local", "active")
     disp_init.set_route_mode("codex_remote", "legacy")
     disp_init.close()
 
@@ -649,7 +650,7 @@ def test_audit_regressions_toctou_freeze_saturation_noncodex_and_dup_keys(tmp_pa
         import json
 
         mid_agy = "00000000-0000-4000-8000-000000000703"
-        disp.set_route_mode("agy_gui", "active", now=now)
+        seed_route_mode_sql(disp, "agy_gui", "active", now=now)
         disp.persist_intent(
             DispatchTarget(mid_agy, agy_rec, "agy_gui", "wake", SENDER, "c-au3", 1, now, now + 3600),
             now=now,

@@ -223,6 +223,14 @@ def apply_individual_results(
                 )
 
 
+def ensure_schema_in_tx(conn: sqlite3.Connection) -> None:
+    """Create schema tables/indexes inside an active transaction without executescript's implicit COMMIT."""
+    for stmt in SCHEMA_SQL.split(";"):
+        sql = stmt.strip()
+        if sql:
+            conn.execute(sql)
+
+
 def init_default_routes(conn: sqlite3.Connection, lock: threading.RLock) -> None:
     """Seed default legacy route rows without overwriting existing assignments."""
     now = time.time()
@@ -406,68 +414,73 @@ def cli_events(
     target_db = Path(db_path) if db_path else (layout.state_dir / "bus-v1" / "dispatch.sqlite3")
     if cmd in ("set-mode", "revert"):
         from fulcrum.codex_cutover import validate_canonical_bus_db
+        from fulcrum.codex_readiness import inspect_notify_peers_file_override
 
         try:
             target_db = validate_canonical_bus_db(layout.state_dir / "bus-v1", target_db)
         except ValueError:
             return 2
+        peers_override, bad_override = inspect_notify_peers_file_override(layout)
+        if bad_override or (
+            peers_override is not None
+            and peers_override != (layout.state_dir / "bus-v1" / "peers.json").resolve()
+        ):
+            return 2
         if route not in VALID_ROUTES:
             return 2
         if cmd == "set-mode" and mode not in ROUTE_MODES:
             return 2
+        if cmd == "set-mode" and mode == "active" and route in ("codex_local", "codex_remote"):
+            from fulcrum.codex_promotion import promote_codex_route_cli
+
+            ready_ok, blockers, reconciled_legacy = promote_codex_route_cli(layout, route, target_db)
+            if not ready_ok:
+                out: dict[str, Any] = {
+                    "ok": False,
+                    "route": route,
+                    "requested_mode": mode,
+                    "error": "promotion_blocked",
+                    "promotion_blockers": blockers,
+                }
+                print(json.dumps(out, indent=2, sort_keys=True))
+                return 1
+            _pulse_events_wake(target_db)
+            print(json.dumps({"route": route, "mode": mode, "legacy_marked": reconciled_legacy}, indent=2, sort_keys=True))
+            return 0
+        if cmd == "set-mode" and mode == "active":
+            from fulcrum.codex_guard import snapshot_wake_dispatch_state
+            from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
+
+            if route in WAKE_RECEIPT_ROUTES and snapshot_wake_dispatch_state(target_db.parent / "wake-dispatch.json").corrupt:
+                print(json.dumps({"ok": False, "route": route, "requested_mode": mode, "error": "promotion_blocked", "promotion_blockers": ["wake_state_corrupt"]}, indent=2, sort_keys=True))
+                return 1
         lock = threading.RLock()
+        existed_before = target_db.exists()
         conn = open_private_sqlite(target_db)
         try:
-            from fulcrum.codex_ownership import ensure_ownership_schema
+            from fulcrum.codex_cutover import promote_route_to_active_tx
 
-            conn.executescript(SCHEMA_SQL)
-            ensure_ownership_schema(conn, lock)
-            init_default_routes(conn, lock)
             with Tx(conn, lock):
                 ts = time.time()
+                ensure_schema_in_tx(conn)
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+                if "ownership_version" not in cols:
+                    conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
+                for rname in VALID_ROUTES:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)",
+                        (rname, ts),
+                    )
                 if cmd == "set-mode":
                     assert mode is not None
-                    if mode == "active" and route in ("codex_local", "codex_remote"):
-                        from fulcrum.codex_cutover import promote_route_to_active_tx
-                        from fulcrum.codex_host import build_codex_classifier
-                        from fulcrum.codex_readiness import verify_route_promotion_readiness
-
-                        ready_ok, blockers, _rep = verify_route_promotion_readiness(
-                            layout, route, conn=conn, db_path=target_db, now=ts
-                        )
-                        if not ready_ok:
-                            out = {
-                                "ok": False,
-                                "route": route,
-                                "requested_mode": mode,
-                                "error": "promotion_blocked",
-                                "promotion_blockers": blockers,
-                            }
-                            print(json.dumps(out, indent=2, sort_keys=True))
-                            return 1
-                        conn.execute(
-                            "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
-                            "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
-                            (route, mode, ts),
-                        )
-                        reconciled_legacy = promote_route_to_active_tx(
-                            conn,
-                            route,
-                            ts,
-                            db_path=target_db,
-                            codex_classifier=build_codex_classifier(layout, now_fn=lambda: ts),
-                        )
-                    else:
-                        conn.execute(
-                            "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
-                            "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
-                            (route, mode, ts),
-                        )
-                        reconciled_legacy = 0
-                        if mode == "active":
-                            from fulcrum.codex_cutover import promote_route_to_active_tx
-
-                            reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db)
+                    reconciled_legacy = 0
+                    if mode == "active":
+                        reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db)
+                    conn.execute(
+                        "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+                        (route, mode, ts),
+                    )
                     out = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
                 else:
                     conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
@@ -478,8 +491,21 @@ def cli_events(
                         (ts, route),
                     )
                     out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}
-        finally:
+        except ValueError:
             conn.close()
+            if not existed_before:
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        Path(f"{target_db}{suffix}").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            print(json.dumps({"ok": False, "route": route, "requested_mode": mode, "error": "promotion_blocked", "promotion_blockers": ["wake_state_corrupt"]}, indent=2, sort_keys=True))
+            return 1
+        finally:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         _pulse_events_wake(target_db)
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
@@ -487,22 +513,38 @@ def cli_events(
     default_modes = {r: "legacy" for r in VALID_ROUTES}
     if cmd not in ("dispatch-metrics", "routes", "readiness"):
         return 2
-    from fulcrum.codex_readiness import evaluate_codex_readiness
-    from fulcrum.events_worker import build_live_adapters
+    from fulcrum.codex_readiness import evaluate_codex_readiness, inspect_live_route_capabilities
 
-    live_adapters = build_live_adapters(layout)
-    if not target_db.exists() or target_db.stat().st_size == 0:
-        readiness = evaluate_codex_readiness(layout, db_path=target_db, adapters=live_adapters)
+    live_caps = inspect_live_route_capabilities(layout)
+    cap_adapters = {r: type("_CapProxy", (), {"route_name": r, "capabilities": (lambda _self, c=c: c)})() for r, c in live_caps.items()}
+    import stat as _stat
+
+    try:
+        target_st = os.lstat(target_db)
+    except FileNotFoundError:
+        target_st = None
+    except OSError:
+        print(json.dumps({"ok": False, "error": "db_readonly_aux_unavailable"}, indent=2, sort_keys=True))
+        return 1
+    if target_st is not None and (_stat.S_ISLNK(target_st.st_mode) or not _stat.S_ISREG(target_st.st_mode)):
+        print(json.dumps({"ok": False, "error": "db_readonly_aux_unavailable"}, indent=2, sort_keys=True))
+        return 2
+    if target_st is None or target_st.st_size == 0:
+        readiness = evaluate_codex_readiness(layout, db_path=target_db, adapters=cap_adapters)
         if cmd == "dispatch-metrics":
             print(json.dumps(empty_metrics_snapshot(default_modes, codex_readiness=readiness), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
-            print(json.dumps(build_capabilities_matrix(default_modes, adapters=live_adapters, codex_readiness=readiness), indent=2))
+            print(json.dumps(build_capabilities_matrix(default_modes, adapters=cap_adapters, codex_readiness=readiness), indent=2))
             return 0
         print(json.dumps(readiness, indent=2, sort_keys=True))
         return 0
 
-    conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.OperationalError:
+        print(json.dumps({"ok": False, "error": "db_readonly_aux_unavailable"}, indent=2, sort_keys=True))
+        return 1
     try:
         conn.execute("PRAGMA query_only = ON;")
         conn.execute("PRAGMA temp_store = MEMORY;")
@@ -511,16 +553,21 @@ def cli_events(
         conn.execute("BEGIN")
         modes = dict(default_modes)
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
-            modes[r["route"]] = r["mode"]
+            rn, rm = str(r["route"]), str(r["mode"])
+            if rn in modes and rm in ROUTE_MODES:
+                modes[rn] = rm
         now_ts = time.time()
-        readiness = evaluate_codex_readiness(layout, conn=conn, db_path=target_db, adapters=live_adapters, now=now_ts)
+        readiness = evaluate_codex_readiness(layout, conn=conn, db_path=target_db, adapters=cap_adapters, now=now_ts)
         if cmd == "dispatch-metrics":
             print(json.dumps(query_metrics_snapshot(conn, modes, 0, now=now_ts, codex_readiness=readiness), indent=2, sort_keys=True))
             return 0
         if cmd == "routes":
-            print(json.dumps(build_capabilities_matrix(modes, adapters=live_adapters, codex_readiness=readiness), indent=2))
+            print(json.dumps(build_capabilities_matrix(modes, adapters=cap_adapters, codex_readiness=readiness), indent=2))
             return 0
         print(json.dumps(readiness, indent=2, sort_keys=True))
         return 0
+    except sqlite3.OperationalError:
+        print(json.dumps({"ok": False, "error": "db_readonly_aux_unavailable"}, indent=2, sort_keys=True))
+        return 1
     finally:
         conn.close()

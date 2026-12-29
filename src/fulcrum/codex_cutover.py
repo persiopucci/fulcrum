@@ -74,18 +74,23 @@ def promote_route_to_active_tx(
     db_path: Path,
     fresh_window_s: float = 300.0,
     codex_classifier: Callable[[str], str] | None = None,
+    verified_codex_kinds: dict[str, str] | None = None,
+    active_codex_peers: frozenset[str] | None = None,
+    revoked_addresses: frozenset[str] | None = None,
 ) -> int:
     """Promote route to active inside an existing BEGIN IMMEDIATE transaction.
 
     Blocks dependent routes if wake-dispatch.json is corrupt. Marks historical, expired,
     retried, claimed, or missing-envelope pre-cutover rows legacy_owned while leaving
-    fresh unowned live signed deliveries runnable for the active worker. When a Codex
-    classifier is provided, fresh rows whose classified host kind diverges from route
-    are atomically frozen as persisted/codex_target_ambiguous.
+    fresh unowned live signed deliveries runnable for the active worker. Codex routes
+    require pre-verified host kinds (or an explicit classifier) and atomically freeze
+    divergent, revoked, or unenrolled fresh rows as persisted/codex_target_ambiguous.
     """
     snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
     if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
         raise ValueError("Cannot promote route to active while wake-dispatch.json is corrupt")
+    if route in ("codex_local", "codex_remote") and verified_codex_kinds is None and codex_classifier is None:
+        raise ValueError(f"Cannot promote {route!r} to active without verified Codex host proof")
     rows = conn.execute(
         "SELECT id, message_id, recipient, outcome_reason, attempts, persisted_at, created_at_epoch, expires_at_epoch "
         "FROM dispatches WHERE route = ? AND state IN ('persisted', 'queued') "
@@ -109,9 +114,17 @@ def promote_route_to_active_tx(
             and verified_wake(db_path.parent, mid, recipient, ts, allow_broker=True) is not None
         )
         if is_fresh_unowned:
-            if expected_kind is not None and codex_classifier is not None:
-                kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
-                if kind != expected_kind:
+            if expected_kind is not None:
+                if verified_codex_kinds is not None:
+                    kind = verified_codex_kinds.get(recipient, "unknown")
+                else:
+                    assert codex_classifier is not None
+                    kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+                disallowed_peer = (
+                    (revoked_addresses is not None and recipient in revoked_addresses)
+                    or (route == "codex_local" and active_codex_peers is not None and recipient not in active_codex_peers)
+                )
+                if kind != expected_kind or disallowed_peer:
                     conn.execute(
                         "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
                         "next_retry_at = NULL, ownership_version = ownership_version + 1 "

@@ -24,9 +24,12 @@ from fulcrum.notify import Effects, new_state, run_cycle
 from fulcrum.notify_plan import plan, scan
 from fulcrum.storage import StorageLayout
 from fulcrum.wake import dispatch_antigravity
+from tests._codex_test_helpers import configure_strict_codex_readiness, seed_route_mode_sql
 
 
 def _setup_env(tmp_path: Path, monkeypatch) -> StorageLayout:
+    for key in ("FULCRUM_CODEX_POLICY", "FULCRUM_CODEX_BIN", "FULCRUM_CODEX_SOCKET", "FULCRUM_CODEX_RESUME"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
     monkeypatch.setenv("FULCRUM_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("FULCRUM_CONFIG_DIR", str(tmp_path / "config"))
@@ -70,33 +73,7 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
         assert len(wake_calls) == 2
 
         # 3. Switch codex_local -> 'active' via CLI: pre-cutover unacked m2 becomes legacy_owned (0 replay!).
-        # Satisfy v0.4.5 fail-closed promotion gate (strict policy, stub executable, approved local proof).
-        stub_codex = tmp_path / "stub-codex"
-        stub_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        stub_codex.chmod(0o700)
-        monkeypatch.setenv("FULCRUM_CODEX_BIN", str(stub_codex))
-        monkeypatch.setenv("FULCRUM_CODEX_POLICY", "strict")
-        from fulcrum import codex_host
-
-        host_id = codex_host.resolve_local_host_id(bus.layout)
-        monkeypatch.setattr(
-            codex_host,
-            "resolve_approved_host_source",
-            lambda _layout: (
-                lambda addr, _t: {
-                    "schema": codex_host.CODEX_HOST_SCHEMA,
-                    "address": addr,
-                    "session_id": addr.split(":", 1)[1],
-                    "origin": "codex-host-readonly-v1",
-                    "read_only": True,
-                    "observed_at_epoch": time.time(),
-                    "host_kind": "local",
-                    "host_id": host_id,
-                    "local_proof": True,
-                    "durable_proof": False,
-                }
-            ),
-        )
+        configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[codex])
         assert cli_main(["events", "set-mode", "codex_local", "active"]) == 0
         r3 = router.route(sender, {"action": "send", "to": codex, "body": "Active phase", "correlation": "c-act"})
         m3 = r3["delivered"][codex]
@@ -282,7 +259,7 @@ def test_starvation_cross_corr_fifo_and_agy_cli_isolation(tmp_path: Path, monkey
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp.set_route_mode("codex_local", "active", now=100.0)
+        seed_route_mode_sql(disp, "codex_local", "active", now=100.0)
         # Jammed recipient C1 with an attempting row + 300 queued rows behind it.
         c1 = "codex:00000000-0000-4000-8000-000000000101"
         c2 = "codex:00000000-0000-4000-8000-000000000102"

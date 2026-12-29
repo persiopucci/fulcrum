@@ -15,6 +15,7 @@ from typing import Any
 from fulcrum.broker_events import EVENTS_WAKE_SOCKET, recover_signed_inbox
 from fulcrum.codex_cutover import validate_canonical_bus_db
 from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
+from fulcrum.codex_queue import is_codex_queue_transport_ready
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import (
     AdapterResult,
@@ -93,26 +94,6 @@ def build_live_adapters(
         finally:
             codex_lock.release()
 
-    def _codex_local_ready() -> bool:
-        raw_bin = os.environ.get("FULCRUM_CODEX_BIN", "").strip()
-        codex_bin = Path(raw_bin or (layout.home / ".local" / "bin" / "codex")).expanduser()
-        try:
-            if not (codex_bin.is_file() and os.access(codex_bin, os.X_OK)):
-                return False
-        except OSError:
-            return False
-        sock_raw = os.environ.get("FULCRUM_CODEX_SOCKET", "").strip()
-        if os.environ.get("FULCRUM_CODEX_RESUME") == "1" and not sock_raw:
-            return False
-        if sock_raw:
-            sock_path = Path(sock_raw).expanduser()
-            try:
-                if not sock_path.is_absolute() or not sock_path.is_socket():
-                    return False
-            except OSError:
-                return False
-        return True
-
     def _agy_cli_ready() -> bool:
         if not cli_ep:
             return False
@@ -138,7 +119,7 @@ def build_live_adapters(
             sender=_agy_cli_forward if cli_ep else None,
             endpoint_ready=_agy_cli_ready,
         ),
-        "codex_local": CodexDesktopAdapter(submitter=_codex_submit, transport_ready=_codex_local_ready),
+        "codex_local": CodexDesktopAdapter(submitter=_codex_submit, transport_ready=is_codex_queue_transport_ready),
         "codex_remote": CodexRemoteAdapter(authorized_endpoint=remote_ep),
         "grok": GrokWebhookAdapter.from_notify_config(cfg, secret_dir=layout.config_dir, max_batch=8),
         "muse_mewie": MewieAdapter(socket_path=mewie_sock, reader_active=None),
@@ -221,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_wake_fd=wake_sock.fileno(),
             codex_classifier=build_codex_classifier(layout),
             codex_policy=resolve_codex_policy(layout),
+            layout=layout,
         )
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)

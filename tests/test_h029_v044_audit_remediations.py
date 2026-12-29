@@ -19,6 +19,7 @@ from fulcrum.codex_guard import read_wake_dispatch_state
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter, DispatchTarget
 from fulcrum.storage import StorageLayout
+from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.wake import WakeQueue
 
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
@@ -73,7 +74,7 @@ def test_p1_1_transition_observe_preserves_local_observe_wakes_without_labeling_
         rec = disp.get_record(mid, LOCAL)
         assert rec is not None and rec["lease_owner"] == "legacy:accepted"
         # Active mode still requires positive local proof even in transition_observe.
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         out_act = router.route(SENDER, {"action": "send", "to": LOCAL, "body": "act-trans", "correlation": "c-p11a", "wake": True})
         mid_act = out_act["delivered"][LOCAL]
         disp.run_once(worker_id="w1")
@@ -119,7 +120,7 @@ def test_p1_2_concurrent_divergent_classifications_freeze_in_persistence_tx(tmp_
         is_revoked=lambda a: a in bus.revoked_addresses(),
         codex_classifier=lambda _a: "local",
     )
-    disp.set_route_mode("codex_local", "active")
+    seed_route_mode_sql(disp, "codex_local", "active")
     disp.set_route_mode("codex_remote", "legacy")
     out_holder: dict[str, Any] = {}
     errors: list[BaseException] = []
@@ -206,7 +207,7 @@ def test_p1_3a_notify_initial_signed_wake_shares_sqlite_ownership_with_worker(
         codex_classifier=codex_host.build_codex_classifier(bus.layout),
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         recover_signed_inbox(bus, disp)
         disp.run_once(worker_id="w-p13a")
         assert worker_calls == []
@@ -266,7 +267,7 @@ def test_p1_4_duplicate_json_keys_and_mid_round_corrupt_wake_receipt_abort(tmp_p
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp_rel.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp_rel, "codex_local", "active")
         recover_signed_inbox(bus, disp_rel)
         orig_res_rel = disp_rel._reserve_batch
 
@@ -313,7 +314,7 @@ def test_p1_4_duplicate_json_keys_and_mid_round_corrupt_wake_receipt_abort(tmp_p
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         disp.conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = '', lease_owner = '', attempts = 0 WHERE message_id = ?", (mid,))  # type: ignore[union-attr]
         disp.conn.commit()  # type: ignore[union-attr]
         orig_reserve = disp._reserve_batch
@@ -363,18 +364,24 @@ def test_p1_5_max_attempts_boundary_settles_exhausted_without_corrupting_wake_st
 
 def test_p2_1_fresh_unowned_delivery_reconciled_across_active_promotion_without_releasing_old_stock(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P2.1: promoting to active preserves fresh unowned live delivery while marking old stock legacy_owned."""
+    from tests._codex_test_helpers import configure_strict_codex_readiness
+
     bus = _setup_bus(tmp_path)
     now = time.time()
     mid_fresh = bus.send(SENDER, LOCAL, "fresh", "c-p21f", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
     mid_old = bus.send(SENDER, LOCAL, "old", "c-p21o", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[LOCAL])
     calls: list[str] = []
     disp = EventDispatcher(
         bus.root / "dispatch.sqlite3",
         adapters={"codex_local": CodexDesktopAdapter(submitter=lambda i: (calls.append(i.message_id) or AdapterResult("accepted", "ok")))},
         is_revoked=lambda a: a in bus.revoked_addresses(),
-        codex_classifier=lambda _a: "local",
+        layout=bus.layout,
+        host_source=src,
+        codex_policy="strict",
     )
     try:
         disp.set_route_mode("codex_local", "observe", now=now - 600.0)
@@ -403,7 +410,7 @@ def test_p2_2_post_classifier_expiry_and_pre_effect_revert_or_ack_prevent_dispat
         codex_classifier=lambda _a: (time.sleep(0.22) or "local"),
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         mid_exp = "00000000-0000-4000-8000-000000000901"
         disp.persist_intent(
             DispatchTarget(mid_exp, LOCAL, "codex_local", "wake", SENDER, "c-p22e", 1, now, now + 0.15),
@@ -423,7 +430,7 @@ def test_p2_2_post_classifier_expiry_and_pre_effect_revert_or_ack_prevent_dispat
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp2.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp2, "codex_local", "active")
         mid_rev = "00000000-0000-4000-8000-000000000902"
         disp2.persist_intent(
             DispatchTarget(mid_rev, LOCAL, "codex_local", "wake", SENDER, "c-p22r", 1, time.time(), time.time() + 3600),
@@ -442,7 +449,7 @@ def test_p2_2_post_classifier_expiry_and_pre_effect_revert_or_ack_prevent_dispat
         assert rec_r is not None and rec_r["outcome_reason"] == "uncertain"
 
         disp2._reserve_batch = orig_res  # type: ignore[method-assign]
-        disp2.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp2, "codex_local", "active")
         mid_ack = "00000000-0000-4000-8000-000000000903"
         disp2.persist_intent(
             DispatchTarget(mid_ack, LOCAL, "codex_local", "wake", SENDER, "c-p22a", 1, time.time(), time.time() + 3600),
@@ -570,7 +577,7 @@ def test_unknown_never_unlocks_frozen_rows_and_rearm_respects_policy(
     mid_dur = bus.send(SENDER, DURABLE, "held-dur", "c-dur", ttl=3600, hop=1, broker_wake=True)["delivered"][DURABLE]
     disp = EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=None, codex_policy="transition_observe")
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         disp.persist_intent(
             DispatchTarget(mid_unk, LOCAL, "codex_local", "wake", SENDER, "c-unk", 1, time.time(), time.time() + 3600),
             signal=False,

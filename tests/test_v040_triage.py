@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from fulcrum.events import EventDispatcher
+from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.events_adapters import AdapterResult, DispatchTarget
 from fulcrum.triage import (
     CircuitBreaker,
@@ -58,7 +59,7 @@ class _DummyAdapter:
 def _run_dispatch_sequence(tmp_path: Path, name: str, triage: TriageManager | None) -> list[tuple[str, str, str]]:
     disp = EventDispatcher(tmp_path / f"{name}.sqlite3", adapters={"codex_local": _DummyAdapter()})
     try:
-        disp.set_route_mode("codex_local", "active", now=100.0)
+        seed_route_mode_sql(disp, "codex_local", "active", now=100.0)
         bodies = [
             "Routine doc update with coffee typo.",
             "URGENT P0 prod database outage blocking writes!",

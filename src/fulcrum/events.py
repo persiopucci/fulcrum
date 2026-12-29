@@ -15,8 +15,9 @@ from typing import Any
 
 from fulcrum.codex_cutover import promote_route_to_active_tx
 from fulcrum.codex_guard import WakeStateSnapshot, snapshot_wake_dispatch_state, verify_queued_codex_routes
-from fulcrum.codex_host import resolve_codex_policy
+from fulcrum.codex_host import CodexHostSource, build_codex_classifier, resolve_codex_policy
 from fulcrum.codex_readiness import summarize_dispatcher_readiness
+from fulcrum.events_metrics import KNOWN_OUTCOME_REASONS
 from fulcrum.codex_ownership import (
     VerifiedCodexRow,
     dispatcher_has_remote_submitter,
@@ -73,8 +74,14 @@ class EventDispatcher:
         codex_classifier: Callable[[str], str] | None = None,
         codex_policy: str | None = None,
         remote_submitter_ready: Callable[[], bool] | bool | None = None,
+        layout: StorageLayout | None = None,
+        host_source: CodexHostSource | None = None,
     ) -> None:
         self.db_path = db_path
+        self._layout = layout if layout is not None else StorageLayout.resolve()
+        self._host_source = host_source
+        self._explicit_codex_policy_arg = codex_policy
+        self._codex_policy_valid = codex_policy is None or codex_policy in ("transition_observe", "strict")
         self._lock = threading.RLock()
         self.conn: sqlite3.Connection | None = None
         self._wake_r: int | None = None
@@ -88,11 +95,15 @@ class EventDispatcher:
             ensure_ownership_schema(self.conn, self._lock)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
-            self._codex_classifier = codex_classifier
+            self._codex_classifier = (
+                build_codex_classifier(self._layout, source=host_source)
+                if (codex_classifier is None and host_source is not None)
+                else codex_classifier
+            )
             self._codex_policy = (
                 ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
                 if codex_policy is not None
-                else ("strict" if codex_classifier is not None else resolve_codex_policy())
+                else ("strict" if self._codex_classifier is not None else resolve_codex_policy(self._layout))
             )
             self._remote_submitter_ready = remote_submitter_ready
             self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
@@ -130,17 +141,12 @@ class EventDispatcher:
             fd = getattr(self, attr, None)
             setattr(self, attr, None)
             if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                try: os.close(fd)
+                except OSError: pass
         if self.conn is not None:
-            conn = self.conn
-            self.conn = None
-            try:
-                conn.close()
-            except (OSError, sqlite3.Error):
-                pass
+            conn, self.conn = self.conn, None
+            try: conn.close()
+            except (OSError, sqlite3.Error): pass
 
     def signal_wake(self) -> None:
         wfd = self._wake_w
@@ -152,33 +158,29 @@ class EventDispatcher:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
 
-    def set_route_mode(self, route: str, mode: str, *, now: float | None = None, enforce_readiness: bool = False) -> None:
+    def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
         if route not in VALID_ROUTES:
             raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES:
             raise ValueError(f"Invalid mode {mode!r}")
+        if mode == "active" and route in ("codex_local", "codex_remote"):
+            from fulcrum.codex_promotion import promote_codex_route_dispatcher
+            promote_codex_route_dispatcher(self, route, now=now)
+            return
         with self._tx():
             ts = time.time() if now is None else float(now)
             assert self.conn is not None
-            if enforce_readiness and mode == "active" and route in ("codex_local", "codex_remote"):
-                from fulcrum.codex_readiness import verify_route_promotion_readiness
-                ok, blockers, _rep = verify_route_promotion_readiness(StorageLayout.resolve(), route, conn=self.conn, db_path=self.db_path, adapters=self._adapters, codex_policy=self._codex_policy, now=ts)
-                if not ok:
-                    raise ValueError(f"Cannot promote {route!r} to active: {', '.join(blockers)}")
-            self.conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
             if mode == "active":
-                promote_route_to_active_tx(self.conn, route, ts, db_path=self.db_path, codex_classifier=self._codex_classifier)
-
+                promote_route_to_active_tx(self.conn, route, ts, db_path=self.db_path)
+            self.conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
             return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
         return dispatcher_has_remote_submitter(self)
-
     def route_modes(self) -> dict[str, str]:
         with self._lock:
             assert self.conn is not None
-            rows = self.conn.execute("SELECT route, mode FROM routes ORDER BY route").fetchall()
-            return {row["route"]: row["mode"] for row in rows}
+            return {row["route"]: row["mode"] for row in self.conn.execute("SELECT route, mode FROM routes ORDER BY route").fetchall()}
 
     def revert_route(self, route: str, *, now: float | None = None) -> dict[str, int]:
         """Suspend new dispatches on route, reconcile attempting rows, and restore legacy mode."""
@@ -219,6 +221,8 @@ class EventDispatcher:
             raise ValueError(f"Unsupported route {target.route!r}")
         if (target.recipient not in ("broadcast", "all") and ":" not in target.recipient) or ":" not in target.sender:
             raise ValueError("Invalid sender or recipient address")
+        if outcome_reason_override is not None and outcome_reason_override != "" and outcome_reason_override not in KNOWN_OUTCOME_REASONS:
+            raise ValueError("Unsupported outcome_reason_override")
         ts = time.time() if now is None else float(now)
         suppress = target.recipient == target.sender or target.recipient in ("broadcast", "all") or is_receipt or is_terminal_reply
         reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else (outcome_reason_override or "")))

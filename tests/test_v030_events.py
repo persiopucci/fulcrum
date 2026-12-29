@@ -28,6 +28,7 @@ from fulcrum.events_adapters import (
     build_capabilities_matrix,
 )
 from fulcrum.storage import StorageLayout
+from tests._codex_test_helpers import seed_route_mode_sql
 
 
 def _uid(idx: int) -> str:
@@ -94,7 +95,7 @@ def test_10200_synthetic_deliveries_scale_recovery_and_latency(tmp_path: Path) -
         assert disp.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
         for r in ("codex_local", "agy_gui", "grok"):
-            disp.set_route_mode(r, "active")
+            seed_route_mode_sql(disp, r, "active")
 
         recipients = [
             ("codex:00000000-0000-0000-0000-000000000101", "codex_local"),
@@ -188,7 +189,7 @@ def test_crash_and_exhaustion_reconcile_without_loops_or_blind_resends(tmp_path:
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         t1 = _target(1, corr="c-1", created=100.0, expires=5000.0)
         assert disp.persist_intent(t1, expect_reply=True, signal=True, now=100.0) == "queued"
 
@@ -268,7 +269,7 @@ def test_fifo_fairness_max_hops_revocation_observe_and_revert(tmp_path: Path) ->
         assert disp.persist_intent(_target(14, hop=5), now=100.0) == "max_hops"
 
         # Correlation FIFO: if msg A in corr-fifo is backing off / uncertain, msg B in corr-fifo MUST wait!
-        disp.set_route_mode("codex_local", "active", now=100.0)
+        seed_route_mode_sql(disp, "codex_local", "active", now=100.0)
         msg_a = _target(20, corr="corr-fifo", created=100.0, expires=500.0)
         msg_b = _target(21, corr="corr-fifo", created=101.0, expires=500.0)
         disp.persist_intent(msg_a, now=100.0)
@@ -365,7 +366,7 @@ def test_grok_microbatch_chunking_real_http_tls_and_pre_send_errors(tmp_path: Pa
         codex_classifier=lambda _a: "local",
     )
     try:
-        cdisp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(cdisp, "codex_local", "active")
         errors: list[Exception] = []
 
         def writer(offset: int) -> None:
@@ -493,7 +494,12 @@ def test_dispatch_metrics_expired_non_active_counts(tmp_path: Path, monkeypatch,
         assert cli_snap["backlog_count"] == 2
 
         # Promoting observe route marks pre-cutover rows legacy_owned and zeroes expired_in_observe.
-        disp.set_route_mode("codex_local", "active", now=600.0)
+        from fulcrum.codex_cutover import promote_route_to_active_tx
+
+        with disp._tx():
+            assert disp.conn is not None
+            promote_route_to_active_tx(disp.conn, "codex_local", 600.0, db_path=db, verified_codex_kinds={})
+            disp.conn.execute("UPDATE routes SET mode = 'active', updated_at = 600.0 WHERE route = 'codex_local'")
         after = disp.metrics_snapshot(now=600.0)
         assert after["expired_in_observe"] == 0
         assert after["expired_in_legacy"] == 1

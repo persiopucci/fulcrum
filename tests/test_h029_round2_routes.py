@@ -14,6 +14,7 @@ from fulcrum.bus import Bus
 from fulcrum.codex_guard import verify_queued_codex_routes
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter
+from tests._codex_test_helpers import configure_strict_codex_readiness, seed_route_mode_sql
 from fulcrum.storage import StorageLayout
 from fulcrum.wake import WakeQueue
 
@@ -24,7 +25,7 @@ SENDER = "agy:00000000-0000-4000-8000-000000000099"
 @pytest.fixture
 def bus(tmp_path, monkeypatch):
     monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
-    for key in ("FULCRUM_STATE_DIR", "FULCRUM_NOTIFY_STATE_DIR", "FULCRUM_CONFIG_DIR", "FULCRUM_CODEX_POLICY"):
+    for key in ("FULCRUM_STATE_DIR", "FULCRUM_NOTIFY_STATE_DIR", "FULCRUM_CONFIG_DIR", "FULCRUM_CODEX_POLICY", "FULCRUM_CODEX_SOCKET", "FULCRUM_CODEX_RESUME"):
         monkeypatch.delenv(key, raising=False)
     instance = Bus(StorageLayout.resolve())
     for addr in (TARGET, SENDER):
@@ -87,7 +88,10 @@ def test_worker_preserves_unclassified_observe(bus, monkeypatch, method):
 def test_unknown_freeze_checks_mode_and_version_at_write(bus, change):
     mid = _send(bus, broker=True)
     with EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _: "local") as disp:
-        disp.set_route_mode("codex_local", "observe" if change == "strict" else "active")
+        if change == "strict":
+            disp.set_route_mode("codex_local", "observe")
+        else:
+            seed_route_mode_sql(disp, "codex_local", "active")
         assert recover_signed_inbox(bus, disp) == 1
 
         def classify(_):
@@ -109,7 +113,7 @@ def test_same_route_conflicting_classifications_cannot_dispatch(bus, broker_kind
     adapter = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted", "ok"))
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": adapter},
                          codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(worker, "codex_remote", "active")
         recovered = []
 
         def classify(_):
@@ -133,8 +137,6 @@ def test_same_route_conflicting_classifications_cannot_dispatch(bus, broker_kind
 @pytest.mark.parametrize("stage", ["recovery", "cutover", "active", "known"])
 @pytest.mark.parametrize("delay", [1, 601])
 def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage, delay):
-    from fulcrum import codex_host
-
     mid = _send(bus)
     now = time.time()
     state_file = notify.default_paths()["state"] / "state.json"
@@ -144,8 +146,9 @@ def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage
     history["notified"][mid] = {"to": TARGET, "at": now, "status": "queue-accepted"}
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         codex_classifier=lambda _: "local") as disp:
+                         layout=bus.layout, host_source=src, codex_policy="strict") as disp:
         disp.set_route_mode("codex_local", "observe")
         if stage in ("cutover", "known"):
             assert recover_signed_inbox(bus, disp, now=now + delay)
@@ -156,42 +159,19 @@ def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage
             recover_signed_inbox(bus, disp, now=now + delay)
             assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
         if stage != "active":
-            stub_codex = bus.layout.home / "stub-codex"
-            stub_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            stub_codex.chmod(0o700)
-            monkeypatch.setenv("FULCRUM_CODEX_BIN", str(stub_codex))
-            monkeypatch.setenv("FULCRUM_CODEX_POLICY", "strict")
-            host_id = codex_host.resolve_local_host_id(bus.layout)
-            monkeypatch.setattr(
-                codex_host,
-                "resolve_approved_host_source",
-                lambda _layout: (
-                    lambda addr, _t: {
-                        "schema": codex_host.CODEX_HOST_SCHEMA,
-                        "address": addr,
-                        "session_id": addr.split(":", 1)[1],
-                        "origin": "codex-host-readonly-v1",
-                        "read_only": True,
-                        "observed_at_epoch": time.time(),
-                        "host_kind": "local",
-                        "host_id": host_id,
-                        "local_proof": True,
-                        "durable_proof": False,
-                    }
-                ),
-            )
             assert run_cli_events("set-mode", bus.layout, route="codex_local", mode="active") == 0
         assert disp.run_once(now=now + delay + 1) == 0 and calls == []
         assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
 
 
 @pytest.mark.parametrize("artifact", ["recipient", "runtime", "ack", "corrupt", "uncertain"])
-def test_unsafe_cutover_evidence_is_held(bus, artifact):
+def test_unsafe_cutover_evidence_is_held(bus, monkeypatch, artifact):
     mid = _send(bus)
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         codex_classifier=lambda _: "local") as disp:
+                         layout=bus.layout, host_source=src, codex_policy="strict") as disp:
         disp.set_route_mode("codex_local", "observe")
         assert recover_signed_inbox(bus, disp) == 1
         box = Path(*TARGET.split(":"))
@@ -224,7 +204,7 @@ def test_recovery_blocks_conflicting_existing_remote_row(bus, kind):
     remote = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted"))
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote},
                          codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(worker, "codex_remote", "active")
         mid = _send(bus)
         assert recover_signed_inbox(bus, worker) == 1
         with EventDispatcher(worker.db_path, codex_classifier=lambda _: kind) as second:
@@ -238,7 +218,7 @@ def test_worker_waits_for_in_progress_broker_decision(bus):
     remote = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted"))
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote},
                          codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(worker, "codex_remote", "active")
         runs = []
 
         def classify(_):
@@ -256,10 +236,20 @@ def test_worker_waits_for_in_progress_broker_decision(bus):
             router.events.close()
 
 
-def test_promotion_uses_envelope_age_even_after_late_recovery(bus):
+def test_promotion_uses_envelope_age_even_after_late_recovery(bus, monkeypatch):
     mid = _send(bus)
     late = time.time() + 600
-    with EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _: "local") as disp:
+    from fulcrum import codex_host
+    from tests._codex_test_helpers import make_host_record
+
+    configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
+    host_id = codex_host.resolve_local_host_id(bus.layout)
+    late_src = lambda addr, _t: make_host_record(addr, "local", host_id, late)  # noqa: E731
+    monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _layout: late_src)
+    late_clf = codex_host.build_codex_classifier(bus.layout, source=late_src, now_fn=lambda: late)
+    adapter = CodexDesktopAdapter(submitter=lambda _: AdapterResult("accepted", "ok"))
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
+                         layout=bus.layout, host_source=late_src, codex_classifier=late_clf, codex_policy="strict") as disp:
         disp.set_route_mode("codex_local", "observe")
         assert recover_signed_inbox(bus, disp, now=late) == 1
         disp.set_route_mode("codex_local", "active", now=late + 1)

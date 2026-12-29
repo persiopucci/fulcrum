@@ -7,6 +7,38 @@ import sqlite3
 import time
 from typing import Any
 
+from fulcrum.events_adapters import VALID_ROUTES
+
+KNOWN_STATES: frozenset[str] = frozenset(
+    {"persisted", "queued", "attempting", "adapter_accepted", "native_started", "acked", "replied"}
+)
+KNOWN_OUTCOME_REASONS: frozenset[str] = frozenset(
+    {
+        "suppressed_silent",
+        "max_hops",
+        "expired",
+        "revoked",
+        "pre_send_failed",
+        "unavailable",
+        "max_attempts",
+        "uncertain",
+        "uncertain_exhausted",
+        "refused",
+        "legacy_owned",
+        "codex_target_unknown",
+        "codex_target_ambiguous",
+        "durable_no_submitter",
+    }
+)
+_VALID_MODES: frozenset[str] = frozenset({"legacy", "observe", "active"})
+
+
+def _sanitize_route_modes(route_modes: dict[str, str]) -> dict[str, str]:
+    return {
+        r: (route_modes[r] if route_modes.get(r) in _VALID_MODES else "invalid")
+        for r in VALID_ROUTES
+    }
+
 
 def percentile(sorted_vals: list[float], pct: float) -> float | None:
     if not sorted_vals:
@@ -31,7 +63,7 @@ def empty_metrics_snapshot(
         "unconfirmed_accepted_count": 0,
         "max_queue_age_s": 0.0,
         "empty_queue_ai_calls": 0,
-        "routes": default_modes,
+        "routes": _sanitize_route_modes(default_modes),
         "stage_latency_ms": {
             k: {"samples": 0, "p50": None, "p95": None}
             for k in ("persist_to_attempt", "batch", "network", "native_start", "ack")
@@ -76,11 +108,16 @@ def _query_metrics_snapshot_in_tx(
     ts: float,
     after_s: float,
 ) -> dict[str, Any]:
-    by_state = {r["state"]: int(r["cnt"]) for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state")}
-    by_reason = {
-        r["outcome_reason"]: int(r["cnt"])
-        for r in conn.execute("SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason")
-    }
+    by_state: dict[str, int] = {}
+    for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state"):
+        raw_state = str(r["state"])
+        key = raw_state if raw_state in KNOWN_STATES else "other"
+        by_state[key] = by_state.get(key, 0) + int(r["cnt"])
+    by_reason: dict[str, int] = {}
+    for r in conn.execute("SELECT outcome_reason, COUNT(*) AS cnt FROM dispatches WHERE outcome_reason != '' GROUP BY outcome_reason"):
+        raw_reason = str(r["outcome_reason"])
+        key = raw_reason if raw_reason in KNOWN_OUTCOME_REASONS else "other"
+        by_reason[key] = by_reason.get(key, 0) + int(r["cnt"])
     backlog_count, oldest, expired_in_observe, expired_in_legacy = 0, None, 0, 0
     for r in conn.execute(
         "SELECT route, SUM(CASE WHEN expires_at_epoch > ? THEN 1 ELSE 0 END) AS live_cnt, "
@@ -134,7 +171,7 @@ def _query_metrics_snapshot_in_tx(
         "unconfirmed_accepted_count": unconfirmed_accepted_count,
         "max_queue_age_s": max_queue_age_s,
         "empty_queue_ai_calls": empty_queue_ai_calls,
-        "routes": route_modes,
+        "routes": _sanitize_route_modes(route_modes),
         "stage_latency_ms": {
             "persist_to_attempt": {"samples": len(p_to_a), "p50": percentile(p_to_a, 50), "p95": percentile(p_to_a, 95)},
             "batch": {"samples": len(batch_vals), "p50": percentile(batch_vals, 50), "p95": percentile(batch_vals, 95)},

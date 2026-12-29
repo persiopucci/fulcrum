@@ -68,7 +68,7 @@ def _leg(_to, _s, m_id):
         fh.write(json.dumps({{"mid": m_id, "src": "legacy"}}) + "\\n")
     return "queue-accepted"
 disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={{"codex_local": CodexDesktopAdapter(submitter=_sub)}}, codex_classifier=lambda _a: "local")
-disp.set_route_mode("codex_local", "active")
+disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
 recover_signed_inbox(bus, disp)
 assert disp.run_once(worker_id="w1", now=time.time()) == 1
 disp.revert_route("codex_local")
@@ -105,7 +105,7 @@ from fulcrum.events_adapters import CodexDesktopAdapter
 from fulcrum.storage import StorageLayout
 bus = Bus(StorageLayout.resolve())
 disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": CodexDesktopAdapter(submitter=lambda _i: os._exit(11))}, codex_classifier=lambda _a: "local")
-disp.set_route_mode("codex_local", "active")
+disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
 recover_signed_inbox(bus, disp)
 disp.run_once(worker_id="crash-res", now=time.time())
 """,
@@ -183,7 +183,7 @@ def _leg(_to, _s, m_id):
     return "queue-accepted"
 WakeQueue(bus, dispatch=_leg, codex_classifier=lambda _a: "local").recover()
 disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={{"codex_local": CodexDesktopAdapter(submitter=_sub)}}, codex_classifier=lambda _a: "local")
-disp.set_route_mode("codex_local", "active")
+disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
 recover_signed_inbox(bus, disp)
 disp.run_once(worker_id="r1", now=time.time() + 120.0)
 disp.run_once(worker_id="r2", now=time.time() + 300.0)
@@ -242,7 +242,7 @@ def _leg(_to, _s, m_id):
         fh.write(json.dumps({{"mid": m_id, "src": "wake-replay"}}) + "\\n")
     return "queue-accepted"
 disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={{"codex_local": CodexDesktopAdapter(submitter=_sub)}}, codex_classifier=lambda _a: "local")
-disp.set_route_mode("codex_local", "active")
+disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
 recover_signed_inbox(bus, disp)
 disp.run_once(worker_id="w1", now=time.time() + 120.0)
 disp.revert_route("codex_local")
@@ -287,7 +287,7 @@ def test_reverse_active_to_legacy_switch_concurrency_both_orders(tmp_path: Path,
     )
     wq = WakeQueue(bus, dispatch=_l_sub, codex_classifier=clf)
     try:
-        disp.set_route_mode("codex_local", "active")
+        disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
         recover_signed_inbox(bus, disp, codex_classifier=clf)
 
         def _t_worker() -> None:

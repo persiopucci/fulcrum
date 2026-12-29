@@ -6,8 +6,11 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
+import os
 import socket
 import ssl
+import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -113,14 +116,30 @@ def _safe_bool(fn: Callable[[], object]) -> bool:
         return False
 
 
+def _has_real_remote_submitter(adapter: Any) -> bool:
+    cur, seen = adapter, set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        check = getattr(cur, "has_authorized_submitter", None)
+        if callable(check):
+            return bool(check())
+        cur = getattr(cur, "_inner", None)
+    return False
+
+
 def resolve_adapter_capabilities(route: str, adapter: Any | None) -> AdapterCapabilities:
-    """Return declared capabilities for adapter, failing closed when absent."""
-    cap_fn = getattr(adapter, "capabilities", None) if adapter is not None else None
+    """Return route-bound capabilities for adapter, failing closed on mismatch or absence."""
+    pull_default = route in ("codex_remote", "agy_cli", "muse_mewie")
+    if adapter is None or getattr(adapter, "route_name", None) != route:
+        return AdapterCapabilities(route, False, pull_default, False)
+    cap_fn = getattr(adapter, "capabilities", None)
     if callable(cap_fn):
         res = cap_fn()
-        if isinstance(res, AdapterCapabilities):
+        if isinstance(res, AdapterCapabilities) and res.route == route:
+            if route == "codex_remote" and not _has_real_remote_submitter(adapter):
+                return AdapterCapabilities(route, False, True, False)
             return res
-    return AdapterCapabilities(route=route, authorized_submitter_ready=False, pull_only=route in ("codex_remote", "agy_cli", "muse_mewie"), supports_status_probe=False)
+    return AdapterCapabilities(route, False, pull_default, False)
 
 
 class CodexDesktopAdapter:
@@ -180,11 +199,9 @@ class CodexRemoteAdapter:
 
     def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._endpoint or self._submitter is None:
-            return AdapterResult(outcome="unavailable", reason="no_authorized_remote_endpoint")
+            return AdapterResult("unavailable", "no_authorized_remote_endpoint")
         return self._submitter(self._endpoint, item)
-
-    def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        return None
+    def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None: return None
 
 
 class AgyGuiAdapter:
@@ -245,6 +262,37 @@ class AgyCliAdapter:
         return None
 
 
+def _parse_positive_timeout(raw: Any, default: float = 10.0) -> float | None:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw) if isinstance(raw, (int, float)) else float(str(raw).strip())
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def _read_bounded_secret(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(4097)
+        return raw if (0 < len(raw) <= 4096) else None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 class GrokWebhookAdapter:
     """Event-driven Grok webhook route with bounded micro-batching and HMAC signing."""
 
@@ -298,7 +346,10 @@ class GrokWebhookAdapter:
     ) -> GrokWebhookAdapter:
         """Build adapter matching fulcrum-notify HTTPS/Stripe-style receiver settings without exposing secrets."""
         grok_names = list(cfg["grok_names"]) if isinstance(cfg.get("grok_names"), list) else None
-        timeout_s = float(cfg.get("webhook_timeout") or 10.0)
+        parsed_to = _parse_positive_timeout(cfg.get("webhook_timeout"), 10.0)
+        if parsed_to is None:
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=10.0, max_batch=max_batch)
+        timeout_s = parsed_to
         raw_url = str(cfg.get("webhook_url") or "").strip()
         if not raw_url:
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
@@ -306,20 +357,12 @@ class GrokWebhookAdapter:
             endpoint = urlsplit(raw_url)
             host = (endpoint.hostname or "").strip()
             loopback = host.lower() in ("127.0.0.1", "localhost", "::1")
-            if (
-                (endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback))
-                or not host
-                or endpoint.username is not None
-                or endpoint.fragment
-                or endpoint.port == 0
-            ):
+            if (endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback)) or not host or endpoint.username is not None or endpoint.fragment or endpoint.port == 0:
                 raise ValueError("Invalid webhook endpoint")
-            port = int(endpoint.port or (443 if endpoint.scheme == "https" else 80))
-            path = (endpoint.path or "/") + (f"?{endpoint.query}" if endpoint.query else "")
+            port, path = int(endpoint.port or (443 if endpoint.scheme == "https" else 80)), (endpoint.path or "/") + (f"?{endpoint.query}" if endpoint.query else "")
         except (TypeError, ValueError, AttributeError):
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
 
-        secret_bytes: bytes | None = None
         secret_cfg = str(cfg.get("secret_file") or "").strip()
         if (not secret_cfg or secret_cfg == "~/.config/fulcrum/grok-webhook.secret") and secret_dir is not None:
             secret_path = secret_dir / "grok-webhook.secret"
@@ -327,27 +370,9 @@ class GrokWebhookAdapter:
             secret_path = Path(secret_cfg).expanduser()
         else:
             secret_path = Path.home() / ".config" / "fulcrum" / "grok-webhook.secret"
-        try:
-            secret_bytes = secret_path.read_bytes()
-        except OSError:
-            secret_bytes = None
-        return cls(
-            host=host,
-            port=port,
-            path=path,
-            use_tls=(endpoint.scheme == "https"),
-            secret=secret_bytes,
-            timeout_s=timeout_s,
-            max_batch=max_batch,
-            wire_format="notify_v1",
-            grok_names=grok_names,
-        )
+        return cls(host=host, port=port, path=path, use_tls=(endpoint.scheme == "https"), secret=_read_bounded_secret(secret_path), timeout_s=timeout_s, max_batch=max_batch, wire_format="notify_v1", grok_names=grok_names)
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._host and self._transport is None:
             return AdapterResult(outcome="pre_send_failed", reason="webhook_not_configured")
         if self._transport is None and not self._use_tls and self._host not in ("127.0.0.1", "localhost", "::1"):
@@ -479,9 +504,7 @@ class GrokWebhookAdapter:
         if rem <= 0:
             raise _ConnectTimeoutError("deadline_before_connect")
         conn_cls = http.client.HTTPSConnection if self._use_tls else http.client.HTTPConnection
-        kwargs: dict[str, Any] = {"timeout": rem}
-        if self._use_tls:
-            kwargs["context"] = ssl.create_default_context()
+        kwargs: dict[str, Any] = {"timeout": rem, **({"context": ssl.create_default_context()} if self._use_tls else {})}
         conn = conn_cls(self._host, self._port, **kwargs)
         try:
             try:
@@ -539,9 +562,7 @@ class MewieAdapter:
         return AdapterResult(outcome="unavailable", reason="mewie_pull_only_waiting")
 
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        if self._reader_active is not None and self._reader_active():
-            return "accepted"
-        return None
+        return "accepted" if (self._reader_active is not None and self._reader_active()) else None
 
 
 def build_capabilities_matrix(
@@ -563,19 +584,5 @@ def build_capabilities_matrix(
         r_info = r_routes.get(route, {}) if isinstance(r_routes, dict) else {}
         is_codex = route in ("codex_local", "codex_remote")
         blockers = list(r_info.get("promotion_blockers", [])) if isinstance(r_info, dict) else []
-        rows.append(
-            {
-                "route": route,
-                "mode": route_modes.get(route, "legacy"),
-                "simulated_verified": bool(sim.get(route, False)),
-                "real_verified": is_real,
-                "status": "verified" if is_real else "limited",
-                "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready,
-                "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only,
-                "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe,
-                "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True,
-                "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False,
-                "promotion_blockers": blockers,
-            }
-        )
+        rows.append({"route": route, "mode": route_modes.get(route, "legacy"), "simulated_verified": bool(sim.get(route, False)), "real_verified": is_real, "status": "verified" if is_real else "limited", "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready, "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only, "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe, "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True, "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False, "promotion_blockers": blockers})
     return rows
