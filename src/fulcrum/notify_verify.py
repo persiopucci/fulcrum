@@ -22,6 +22,10 @@ _MAX_ENV_BYTES = 256 * 1024
 
 def canonical_bus_root(inbox: Path, cfg: dict[str, Any]) -> Path:
     """Derive shared state exclusively from the inbox. Overrides must agree."""
+    from fulcrum.codex_context import resolve_raw_override_path
+
+    if cfg.get("_invalid_notify_config"):
+        raise ValueError("Invalid notify configuration")
     state = inbox.parent.resolve()
     root = state / "bus-v1"
     if inbox.name != "inbox" or inbox.is_symlink() or root.is_symlink():
@@ -32,8 +36,10 @@ def canonical_bus_root(inbox: Path, cfg: dict[str, Any]) -> Path:
         raise ValueError("Expected canonical bus files")
     for name, expected in (("peers_file", peers), ("db", db), ("dispatch_db", db), ("state_dir", state)):
         value = cfg.get(name)
-        if value not in (None, "") and Path(value).expanduser().resolve() != expected:
-            raise ValueError(f"{name} is inconsistent with the inbox")
+        if value not in (None, ""):
+            resolved = resolve_raw_override_path(value)
+            if resolved is None or resolved != expected:
+                raise ValueError(f"{name} is inconsistent with the inbox")
     return root
 
 

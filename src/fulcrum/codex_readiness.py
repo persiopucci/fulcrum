@@ -15,9 +15,10 @@ from urllib.parse import urlsplit
 
 from fulcrum import codex_host
 from fulcrum.codex_context import (
-    MAX_NOTIFY_BYTES, DbCorruptOrInvalidError, DbReadonlyAuxError, RegistrySnapshot,
-    inspect_notify_canonical_context, load_registry_snapshot, open_readonly_sqlite_no_aux,
-    parse_bounded_timeout, read_bounded_bytes, read_bounded_json, safe_expand_path, safe_resolve_path,
+    MAX_NOTIFY_BYTES, DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
+    RegistrySnapshot, classify_sqlite_error, inspect_notify_canonical_context, load_registry_snapshot,
+    open_readonly_sqlite_no_aux, parse_bounded_timeout, parse_sqlite_float, parse_sqlite_int,
+    read_bounded_bytes, read_bounded_json, safe_expand_path, safe_resolve_path,
 )
 from fulcrum.codex_guard import snapshot_wake_dispatch_state
 from fulcrum.codex_host import (
@@ -36,11 +37,11 @@ _VALID_COVERAGE_KEYS: tuple[str, ...] = ("local", "durable", "unknown", "ambiguo
 _VALID_FAILURE_KEYS: tuple[str, ...] = (
     "no_source", "timeout_or_pool", "source_unavailable", "source_error", "invalid_payload",
     "stale_observation", "probe_cap_exceeded", "registry_corrupt", "wake_state_corrupt",
-    "db_schema_corrupt", "db_corrupt_or_invalid", "db_readonly_aux_unavailable",
+    "db_schema_corrupt", "db_corrupt_or_invalid", "db_busy", "db_readonly_aux_unavailable",
 )
 _PROBE_ERROR_KEYS: tuple[str, ...] = ("timeout_or_pool", "source_unavailable", "source_error", "invalid_payload", "probe_cap_exceeded")
 _EXTERNAL_FAILURE_KEYS: frozenset[str] = frozenset(
-    {"probe_cap_exceeded", "registry_corrupt", "wake_state_corrupt", "db_schema_corrupt", "db_corrupt_or_invalid", "db_readonly_aux_unavailable"}
+    {"probe_cap_exceeded", "registry_corrupt", "wake_state_corrupt", "db_schema_corrupt", "db_corrupt_or_invalid", "db_busy", "db_readonly_aux_unavailable"}
 )
 
 _read_bounded_bytes = read_bounded_bytes
@@ -172,8 +173,12 @@ def _read_db_context(
     fresh_codex_addrs: list[str] = []
     schema_corrupt = False
     if _table_exists(conn, "routes"):
-        for row in conn.execute("SELECT route, mode FROM routes"):
+        for row in conn.execute("SELECT route, mode, updated_at FROM routes"):
             rname, rmode = str(row[0]), str(row[1])
+            try:
+                parse_sqlite_float(row[2])
+            except DbSchemaDataError:
+                schema_corrupt = True
             if rname not in modes or rmode not in _VALID_MODES:
                 schema_corrupt = True
                 continue
@@ -186,14 +191,20 @@ def _read_db_context(
         ):
             reason = str(row[0])
             if reason in guard_holds:
-                guard_holds[reason] = int(row[1])
+                guard_holds[reason] = parse_sqlite_int(row[1])
         for row in conn.execute(
             "SELECT route, COUNT(*) FROM dispatches WHERE state IN ('persisted', 'queued') "
             "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND lease_owner = '' GROUP BY route"
         ):
             rname = str(row[0])
             if rname in reconcilable:
-                reconcilable[rname] = int(row[1])
+                reconcilable[rname] = parse_sqlite_int(row[1])
+        for row in conn.execute("SELECT persisted_at, created_at_epoch, expires_at_epoch, attempts FROM dispatches LIMIT 1024"):
+            try:
+                parse_sqlite_float(row[0]); parse_sqlite_float(row[1]); parse_sqlite_float(row[2]); parse_sqlite_int(row[3])
+            except DbSchemaDataError:
+                schema_corrupt = True
+                break
         seen: set[str] = set()
         for row in conn.execute(
             "SELECT DISTINCT recipient FROM dispatches WHERE route IN ('codex_local', 'codex_remote') "
@@ -213,14 +224,16 @@ def _compute_blockers(
     route: str, *, canonical_ok: bool, layout_policy: str, layout_policy_issue: str | None,
     effective_policy: str, policy_issue: str | None, source_blocker: str | None,
     authorized_submitter_ready: bool, registry_corrupt: bool, wake_state_corrupt: bool,
-    db_schema_corrupt: bool, db_corrupt: bool, db_readonly_error: bool, probe_failed: bool,
-    local_positive_count: int,
+    db_schema_corrupt: bool, db_corrupt: bool, db_busy: bool, db_readonly_error: bool,
+    probe_failed: bool, positive_proof_expired: bool, local_positive_count: int,
 ) -> list[str]:
     blockers: list[str] = []
     if not canonical_ok:
         blockers.append("non_canonical_bus_db")
     if route in WAKE_RECEIPT_ROUTES and wake_state_corrupt:
         blockers.append("wake_state_corrupt")
+    if db_busy:
+        blockers.append("db_busy")
     if db_corrupt:
         blockers.append("db_corrupt_or_invalid")
     if db_schema_corrupt:
@@ -241,6 +254,8 @@ def _compute_blockers(
             blockers.append("registry_corrupt")
         if probe_failed:
             blockers.append("host_source_probe_failed")
+        if positive_proof_expired:
+            blockers.append("stale_host_proof")
         if route == "codex_local" and local_positive_count < 1:
             blockers.append("no_positive_local_proof")
     return blockers
@@ -250,15 +265,16 @@ def _resolve_caps_map(layout: StorageLayout, adapters: Mapping[str, Any] | None)
     return inspect_live_route_capabilities(layout) if adapters is None else {r: resolve_adapter_capabilities(r, adapters.get(r)) for r in VALID_ROUTES}
 
 
-def _record_verdicts_at_end(verdicts: list[tuple[bool, ProbeVerdict]], end_ts: float) -> tuple[dict[str, Any], dict[str, Any]]:
-    peer_tel, pend_tel = CodexClassifierTelemetry(), CodexClassifierTelemetry()
+def _record_verdicts_at_end(verdicts: list[tuple[bool, ProbeVerdict]], end_ts: float) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    peer_tel, pend_tel, any_pos_expired = CodexClassifierTelemetry(), CodexClassifierTelemetry(), False
     for is_peer, v in verdicts:
         target_tel = peer_tel if is_peer else pend_tel
         if v.kind in ("local", "durable") and (v.valid_proof_epoch is None or (end_ts - v.valid_proof_epoch) > _MAX_AGE_S):
+            any_pos_expired = True
             target_tel.record("unknown", failure="stale_observation", latency_ms=v.latency_ms, observed_at_epoch=v.valid_obs_epoch, valid_proof_at_epoch=None)
         else:
             target_tel.record(v.kind, failure=v.failure, latency_ms=v.latency_ms, observed_at_epoch=v.valid_obs_epoch, valid_proof_at_epoch=v.valid_proof_epoch)
-    return peer_tel.snapshot(now=end_ts), pend_tel.snapshot(now=end_ts)
+    return peer_tel.snapshot(now=end_ts), pend_tel.snapshot(now=end_ts), any_pos_expired
 
 
 def _finite_float_or_none(val: Any) -> float | None:
@@ -309,7 +325,7 @@ def evaluate_codex_readiness(
     wake_snap = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json")
     reg_snap = load_registry_snapshot(bus_root)
 
-    db_readonly_error = db_corrupt = schema_corrupt = False
+    db_readonly_error = db_corrupt = db_busy = schema_corrupt = False
     modes = {r: "legacy" for r in VALID_ROUTES}
     guard_holds = {r: 0 for r in _GUARD_REASONS}
     reconcilable = {r: 0 for r in VALID_ROUTES}
@@ -317,17 +333,27 @@ def evaluate_codex_readiness(
     if conn is not None:
         try:
             modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(conn, base_ts)
-        except sqlite3.DatabaseError:
-            db_corrupt = True
+        except DbSchemaDataError:
+            schema_corrupt = True
+        except sqlite3.DatabaseError as exc:
+            code = classify_sqlite_error(exc)
+            db_busy, db_corrupt = (code == "db_busy"), (code != "db_busy")
     else:
         try:
             with closing(open_readonly_sqlite_no_aux(target_db)) as ro_conn:
                 ro_conn.execute("BEGIN")
                 modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(ro_conn, base_ts)
-        except (DbCorruptOrInvalidError, sqlite3.DatabaseError):
+        except DbBusyError:
+            db_busy = True
+        except DbSchemaDataError:
+            schema_corrupt = True
+        except DbCorruptOrInvalidError:
             db_corrupt = True
         except DbReadonlyAuxError:
             db_readonly_error = True
+        except sqlite3.DatabaseError as exc:
+            code = classify_sqlite_error(exc)
+            db_busy, db_corrupt = (code == "db_busy"), (code != "db_busy")
 
     peer_set = set(reg_snap.active_codex_peers)
     all_targets = sorted(peer_set | set(fresh_addrs))
@@ -350,13 +376,14 @@ def evaluate_codex_readiness(
         collected.append((addr in peer_set, v))
 
     end_ts = (base_ts + max(0.0, time.monotonic() - t0_mono)) if has_fixed_now else time.time()
-    peer_tel, pend_tel = _record_verdicts_at_end(collected, end_ts)
+    peer_tel, pend_tel, any_pos_expired = _record_verdicts_at_end(collected, end_ts)
     coverage = {k: int(peer_tel.get("class_coverage", {}).get(k, 0)) for k in _VALID_COVERAGE_KEYS}
     failures = {k: int(peer_tel.get("failures", {}).get(k, 0)) + int(pend_tel.get("failures", {}).get(k, 0)) for k in _VALID_FAILURE_KEYS if k not in _EXTERNAL_FAILURE_KEYS}
     failures.update(
         probe_cap_exceeded=1 if probe_cap_exceeded else 0, registry_corrupt=1 if reg_snap.corrupt else 0,
         wake_state_corrupt=1 if wake_snap.corrupt else 0, db_schema_corrupt=1 if schema_corrupt else 0,
-        db_corrupt_or_invalid=1 if db_corrupt else 0, db_readonly_aux_unavailable=1 if db_readonly_error else 0,
+        db_corrupt_or_invalid=1 if db_corrupt else 0, db_busy=1 if db_busy else 0,
+        db_readonly_aux_unavailable=1 if db_readonly_error else 0,
     )
     probe_failed = budget_exhausted or any(failures[k] > 0 for k in _PROBE_ERROR_KEYS)
 
@@ -368,8 +395,9 @@ def evaluate_codex_readiness(
             effective_policy=effective_policy, policy_issue=policy_issue,
             source_blocker=source_blocker if is_codex else None, authorized_submitter_ready=caps.authorized_submitter_ready,
             registry_corrupt=reg_snap.corrupt, wake_state_corrupt=wake_snap.corrupt,
-            db_schema_corrupt=schema_corrupt, db_corrupt=db_corrupt, db_readonly_error=db_readonly_error,
-            probe_failed=probe_failed, local_positive_count=coverage["local"],
+            db_schema_corrupt=schema_corrupt, db_corrupt=db_corrupt, db_busy=db_busy,
+            db_readonly_error=db_readonly_error, probe_failed=probe_failed,
+            positive_proof_expired=any_pos_expired, local_positive_count=coverage["local"],
         )
         routes_out[route] = {
             "mode": modes.get(route, "legacy"),
@@ -404,12 +432,12 @@ def summarize_dispatcher_readiness(
     local_caps = resolve_adapter_capabilities("codex_local", adapters.get("codex_local"))
     remote_caps = resolve_adapter_capabilities("codex_remote", adapters.get("codex_remote"))
     src_ready = False
-    if codex_classifier is not None:
-        has_src_fn, get_src_fn = getattr(codex_classifier, "has_authoritative_source", None), getattr(codex_classifier, "underlying_source", None)
-        src_ready = bool(has_src_fn()) if callable(has_src_fn) else False
-        if src_ready and layout is not None and callable(get_src_fn):
+    if codex_classifier is not None and layout is not None:
+        get_src_fn = getattr(codex_classifier, "underlying_source", None)
+        if callable(get_src_fn):
             approved = codex_host.resolve_approved_host_source(layout)
-            src_ready = approved is not None and get_src_fn() is approved and (host_source is None or host_source is approved)
+            clf_src = get_src_fn()
+            src_ready = bool(approved is not None and clf_src is approved and (host_source is None or host_source is approved))
     summary = default_readiness_summary(
         effective_policy=codex_policy, authoritative_source_ready=src_ready,
         local_submitter_ready=local_caps.authorized_submitter_ready, remote_submitter_ready=remote_caps.authorized_submitter_ready,

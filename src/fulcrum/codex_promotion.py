@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +16,10 @@ from typing import Any
 
 from fulcrum import codex_host
 from fulcrum.codex_context import (
-    DbCorruptOrInvalidError, DbReadonlyAuxError, inspect_notify_canonical_context,
-    inspect_sqlite_file_header, load_registry_snapshot, open_existing_sqlite_no_pragma,
-    open_readonly_sqlite_no_aux, publish_new_sqlite_atomic, read_bounded_bytes,
+    DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
+    classify_sqlite_error, enforce_private_db_mode, inspect_notify_canonical_context,
+    load_registry_snapshot, open_existing_sqlite_no_pragma, open_readonly_sqlite_no_aux,
+    parse_sqlite_float, parse_sqlite_int, publish_new_sqlite_atomic, read_bounded_bytes,
 )
 from fulcrum.codex_cutover import (
     PreparedPromotionPlan, apply_route_promotion_plan_tx,
@@ -86,6 +87,7 @@ def _check_policy_consistency(
 def _probe_targets_outside_tx(
     layout: StorageLayout, source: CodexHostSource, targets: list[str], *,
     base_ts: float, t0_mono: float, has_fixed_now: bool, total_budget_s: float, per_probe_timeout_s: float,
+    probe_fn: Callable[..., ProbeVerdict] | None = None,
 ) -> tuple[dict[str, ProbeVerdict], list[str]]:
     verdicts: dict[str, ProbeVerdict] = {}
     deadline = time.monotonic() + max(0.05, float(total_budget_s))
@@ -93,10 +95,11 @@ def _probe_targets_outside_tx(
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             return verdicts, ["host_source_probe_failed"]
-        v = probe_codex_target_detailed(
-            layout, addr, source=source, timeout_s=min(float(per_probe_timeout_s), rem),
-            max_age_s=_MAX_AGE_S, now_fn=lambda: _now_for_commit(base_ts, t0_mono, has_fixed_now),
-        )
+        now_fn = lambda: _now_for_commit(base_ts, t0_mono, has_fixed_now)  # noqa: E731
+        if probe_fn is not None:
+            v = probe_fn(addr, timeout_cap_s=min(float(per_probe_timeout_s), rem), now_fn=now_fn)
+        else:
+            v = probe_codex_target_detailed(layout, addr, source=source, timeout_s=min(float(per_probe_timeout_s), rem), max_age_s=_MAX_AGE_S, now_fn=now_fn)
         verdicts[addr] = v
         if v.failure in _HARD_PROBE_FAILURES:
             return verdicts, ["host_source_probe_failed"]
@@ -104,11 +107,7 @@ def _probe_targets_outside_tx(
 
 
 def _adapter_ready_for_route(layout: StorageLayout, route: str, adapters: Mapping[str, Any] | None) -> bool:
-    return (
-        inspect_route_capability(layout, route).authorized_submitter_ready
-        if adapters is None
-        else resolve_adapter_capabilities(route, adapters.get(route)).authorized_submitter_ready
-    )
+    return inspect_route_capability(layout, route).authorized_submitter_ready if adapters is None else resolve_adapter_capabilities(route, adapters.get(route)).authorized_submitter_ready
 
 
 def _read_route_and_candidates(
@@ -118,7 +117,7 @@ def _read_route_and_candidates(
     if _table_exists(conn, "routes"):
         rrow = conn.execute("SELECT mode, updated_at FROM routes WHERE route = ?", (route,)).fetchone()
         if rrow is not None:
-            prior_route_state = (str(rrow[0]), float(rrow[1]))
+            prior_route_state = (str(rrow[0]), parse_sqlite_float(rrow[1]))
     candidate_rows: list[dict[str, Any]] = []
     prior_candidates: dict[int, tuple[int, str, str, str]] = {}
     if _table_exists(conn, "dispatches"):
@@ -132,13 +131,14 @@ def _read_route_and_candidates(
             (route,),
         ).fetchall()
         for row in rows:
-            rid, own_ver = int(row["id"]), int(row["ownership_version"])
+            rid, own_ver = parse_sqlite_int(row["id"]), parse_sqlite_int(row["ownership_version"])
             rstate, rreason, rrec = str(row["state"]), str(row["outcome_reason"]), str(row["recipient"])
             candidate_rows.append({
                 "id": rid, "message_id": str(row["message_id"]), "recipient": rrec, "state": rstate,
-                "outcome_reason": rreason, "attempts": int(row["attempts"]),
-                "persisted_at": float(row["persisted_at"]), "created_at_epoch": float(row["created_at_epoch"]),
-                "expires_at_epoch": float(row["expires_at_epoch"]), "ownership_version": own_ver,
+                "outcome_reason": rreason, "attempts": parse_sqlite_int(row["attempts"]),
+                "persisted_at": parse_sqlite_float(row["persisted_at"]),
+                "created_at_epoch": parse_sqlite_float(row["created_at_epoch"]),
+                "expires_at_epoch": parse_sqlite_float(row["expires_at_epoch"]), "ownership_version": own_ver,
             })
             prior_candidates[rid] = (own_ver, rstate, rreason, rrec)
     return prior_route_state, candidate_rows, prior_candidates
@@ -159,12 +159,18 @@ def _now_for_commit(base_ts: float, t0_mono: float, has_fixed_now: bool) -> floa
     return (base_ts + max(0.0, time.monotonic() - t0_mono)) if has_fixed_now else time.time()
 
 
-def _verify_db_identity(canonical_db: Path, expected_identity: tuple[int, int]) -> bool:
+def _verify_identities(canonical_db: Path, expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None) -> bool:
     try:
         st = os.lstat(canonical_db)
+        if expected_db_id is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_db_id):
+            return False
+        if expected_bus_id is not None:
+            pst = os.lstat(canonical_db.parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or (pst.st_dev, pst.st_ino) != expected_bus_id:
+                return False
+        return True
     except OSError:
         return False
-    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == expected_identity
 
 
 def _check_phase2_env(layout: StorageLayout, route: str, bus_root: Path, ctx: _Phase2Ctx) -> tuple[Any, Any]:
@@ -175,9 +181,7 @@ def _check_phase2_env(layout: StorageLayout, route: str, bus_root: Path, ctx: _P
         raise _PromotionAbortedError(["no_authoritative_host_source"])
     if approved_now is not ctx.host_source:
         raise _PromotionAbortedError(["host_source_conflict"])
-    pol_blockers, env_after, pol_digest_after = _check_policy_consistency(
-        layout, explicit_policy=ctx.explicit_policy, explicit_policy_valid=ctx.explicit_policy_valid
-    )
+    pol_blockers, env_after, pol_digest_after = _check_policy_consistency(layout, explicit_policy=ctx.explicit_policy, explicit_policy_valid=ctx.explicit_policy_valid)
     if pol_blockers:
         raise _PromotionAbortedError(pol_blockers)
     if env_after != ctx.env_before or pol_digest_after != ctx.policy_digest_before:
@@ -204,15 +208,18 @@ def _check_proofs_fresh(route: str, verdicts: dict[str, ProbeVerdict], reg_snap:
 
 def _commit_existing_db_tx(
     conn: sqlite3.Connection, lock: threading.RLock, layout: StorageLayout, route: str,
-    bus_root: Path, canonical_db: Path, *, expected_db_identity: tuple[int, int] | None,
+    bus_root: Path, canonical_db: Path, *, disp: Any | None,
+    expected_db_identity: tuple[int, int] | None, expected_bus_identity: tuple[int, int] | None,
     ctx: _Phase2Ctx, verdicts: dict[str, ProbeVerdict], plan: PreparedPromotionPlan,
     base_ts: float, t0_mono: float, has_fixed_now: bool,
 ) -> int:
-    with Tx(conn, lock):
-        if expected_db_identity is not None and not _verify_db_identity(canonical_db, expected_db_identity):
+    with Tx(conn, lock, exclusive=True):
+        if disp is not None and (getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not conn):
             raise _PromotionAbortedError(["non_canonical_bus_db"])
-        commit_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
+        if not _verify_identities(canonical_db, expected_db_identity, expected_bus_identity):
+            raise _PromotionAbortedError(["non_canonical_bus_db"])
         reg_after, wake_after = _check_phase2_env(layout, route, bus_root, ctx)
+        commit_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
         effective_kinds = _check_proofs_fresh(route, verdicts, reg_after, commit_ts)
         _modes, _gh, _rec, fresh_after, schema_corrupt = _read_db_context(conn, commit_ts)
         if schema_corrupt:
@@ -229,7 +236,7 @@ def _commit_existing_db_tx(
         for rname in VALID_ROUTES:
             conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, commit_ts))
         try:
-            legacy_marked = apply_route_promotion_plan_tx(
+            legacy_marked, queued_fresh = apply_route_promotion_plan_tx(
                 conn, route, commit_ts, bus_root=bus_root, plan=plan, verified_codex_kinds=effective_kinds,
                 active_codex_peers=frozenset(reg_after.active_codex_peers),
                 revoked_addresses=reg_after.revoked_addresses, wake_claimed=wake_after.claimed,
@@ -237,15 +244,20 @@ def _commit_existing_db_tx(
         except ValueError as exc:
             raise _PromotionAbortedError(["concurrent_candidate_arrival"]) from exc
 
-        # Recheck clock, approved source, canonical context, and proof validity immediately before COMMIT.
-        final_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
+        # Run slow rechecks FIRST, then read final clock IMMEDIATELY before COMMIT (D3a).
+        if disp is not None and (getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not conn):
+            raise _PromotionAbortedError(["non_canonical_bus_db"])
+        if not _verify_identities(canonical_db, expected_db_identity, expected_bus_identity):
+            raise _PromotionAbortedError(["non_canonical_bus_db"])
         reg_final, _wake_final = _check_phase2_env(layout, route, bus_root, ctx)
+        final_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
         _check_proofs_fresh(route, verdicts, reg_final, final_ts)
+        late_aged = [(rid,) for rid, min_ts, exp_ts, _m, _r in queued_fresh if exp_ts <= final_ts or (final_ts - min_ts) > plan.fresh_window_s]
+        if late_aged:
+            conn.executemany("UPDATE dispatches SET state = 'persisted', outcome_reason = 'legacy_owned', next_retry_at = NULL WHERE id = ? AND lease_owner = ''", late_aged)
+            legacy_marked += len(late_aged)
         if plan.prior_route_state is not None:
-            cur = conn.execute(
-                "UPDATE routes SET mode = 'active', updated_at = ? WHERE route = ? AND mode = ? AND updated_at = ?",
-                (final_ts, route, plan.prior_route_state[0], plan.prior_route_state[1]),
-            )
+            cur = conn.execute("UPDATE routes SET mode = 'active', updated_at = ? WHERE route = ? AND mode = ? AND updated_at = ?", (final_ts, route, plan.prior_route_state[0], plan.prior_route_state[1]))
         else:
             cur = conn.execute("UPDATE routes SET mode = 'active', updated_at = ? WHERE route = ? AND mode = 'legacy'", (final_ts, route))
         if cur.rowcount != 1:
@@ -255,9 +267,10 @@ def _commit_existing_db_tx(
 
 def _promote_two_phase(
     layout: StorageLayout, route: str, db_path: Path, *,
-    conn: sqlite3.Connection | None, lock: threading.RLock | None,
-    expected_db_identity: tuple[int, int] | None, adapters: Mapping[str, Any] | None,
-    host_source: CodexHostSource | None, explicit_policy: str | None,
+    disp: Any | None, conn: sqlite3.Connection | None, lock: threading.RLock | None,
+    expected_db_identity: tuple[int, int] | None, expected_bus_identity: tuple[int, int] | None,
+    adapters: Mapping[str, Any] | None, host_source: CodexHostSource | None,
+    probe_fn: Callable[..., ProbeVerdict] | None, explicit_policy: str | None,
     explicit_policy_valid: bool, now: float | None, extra_blockers: list[str] | None = None,
     max_probe_targets: int = 256, total_budget_s: float = 3.0, per_probe_timeout_s: float = 1.0,
 ) -> tuple[bool, list[str], int]:
@@ -266,9 +279,7 @@ def _promote_two_phase(
     canonical_db, bind_blockers = _check_canonical_binding(layout, db_path)
     if bind_blockers or canonical_db is None:
         return False, bind_blockers or ["non_canonical_bus_db"], 0
-    blockers, env_before, pol_digest_before = _check_policy_consistency(
-        layout, explicit_policy=explicit_policy, explicit_policy_valid=explicit_policy_valid
-    )
+    blockers, env_before, pol_digest_before = _check_policy_consistency(layout, explicit_policy=explicit_policy, explicit_policy_valid=explicit_policy_valid)
     if extra_blockers:
         blockers.extend(b for b in extra_blockers if b not in blockers)
     if (host_source is None or not callable(host_source)) and "no_authoritative_host_source" not in blockers:
@@ -282,24 +293,21 @@ def _promote_two_phase(
     wake_before = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json")
     if wake_before.corrupt:
         blockers.append("wake_state_corrupt")
-    if conn is None:
-        try:
-            inspect_sqlite_file_header(canonical_db)
-        except DbCorruptOrInvalidError:
-            blockers.append("db_corrupt_or_invalid")
-        except DbReadonlyAuxError:
-            blockers.append("db_readonly_aux_unavailable")
     if blockers:
         return False, blockers, 0
 
     has_fixed_now, base_ts, t0_mono = now is not None, (time.time() if now is None else float(now)), time.monotonic()
     try:
-        if conn is not None and lock is not None:
+        if disp is not None:
+            assert conn is not None and lock is not None
+            disp_conn: sqlite3.Connection = conn
             with lock:
-                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(conn, base_ts)
+                if getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not disp_conn:
+                    return False, ["non_canonical_bus_db"], 0
+                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(disp_conn, base_ts)
                 if schema_corrupt:
                     return False, ["db_schema_corrupt"], 0
-                prior_route_state, candidate_rows, _pc = _read_route_and_candidates(conn, route)
+                prior_route_state, candidate_rows, _pc = _read_route_and_candidates(disp_conn, route)
         else:
             with closing(open_readonly_sqlite_no_aux(canonical_db)) as ro_conn:
                 ro_conn.execute("BEGIN")
@@ -307,80 +315,98 @@ def _promote_two_phase(
                 if schema_corrupt:
                     return False, ["db_schema_corrupt"], 0
                 prior_route_state, candidate_rows, _pc = _read_route_and_candidates(ro_conn, route)
-    except (DbCorruptOrInvalidError, sqlite3.DatabaseError):
+    except DbBusyError:
+        return False, ["db_busy"], 0
+    except DbSchemaDataError:
+        return False, ["db_schema_corrupt"], 0
+    except DbCorruptOrInvalidError:
         return False, ["db_corrupt_or_invalid"], 0
     except DbReadonlyAuxError:
         return False, ["db_readonly_aux_unavailable"], 0
+    except sqlite3.DatabaseError as exc:
+        return False, [classify_sqlite_error(exc)], 0
 
     unique_targets = sorted(set(reg_before.active_codex_peers) | set(fresh_db_addrs))
     if len(unique_targets) > max(1, int(max_probe_targets)):
         return False, ["host_source_probe_failed"], 0
     assert host_source is not None
     verdicts, probe_blockers = _probe_targets_outside_tx(
-        layout, host_source, unique_targets, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now,
-        total_budget_s=total_budget_s, per_probe_timeout_s=per_probe_timeout_s,
+        layout, host_source, unique_targets, base_ts=base_ts, t0_mono=t0_mono,
+        has_fixed_now=has_fixed_now, total_budget_s=total_budget_s,
+        per_probe_timeout_s=per_probe_timeout_s, probe_fn=probe_fn,
     )
     if probe_blockers:
         return False, probe_blockers, 0
     if route == "codex_local" and not any(verdicts.get(a) is not None and verdicts[a].kind == "local" for a in reg_before.active_codex_peers):
         return False, ["no_positive_local_proof"], 0
 
-    plan = prepare_route_promotion_plan(
-        bus_root, route, base_ts, prior_route_state=prior_route_state,
-        candidate_rows=candidate_rows, wake_claimed=wake_before.claimed,
-    )
+    plan = prepare_route_promotion_plan(bus_root, route, base_ts, prior_route_state=prior_route_state, candidate_rows=candidate_rows, wake_claimed=wake_before.claimed)
     p2_ctx = _Phase2Ctx(
         host_source=host_source, adapters=adapters, explicit_policy=explicit_policy,
         explicit_policy_valid=explicit_policy_valid, reg_before_digest=reg_before.digest,
         wake_before_digest=wake_before.digest, env_before=env_before, policy_digest_before=pol_digest_before,
     )
-    if conn is not None and lock is not None:
+    if disp is not None:
+        assert conn is not None and lock is not None
         try:
-            with layout.transaction(bus_root):
-                legacy_marked = _commit_existing_db_tx(conn, lock, layout, route, bus_root, canonical_db, expected_db_identity=expected_db_identity, ctx=p2_ctx, verdicts=verdicts, plan=plan, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now)
+            with layout.transaction(layout.state_dir), layout.transaction(bus_root):
+                legacy_marked = _commit_existing_db_tx(conn, lock, layout, route, bus_root, canonical_db, disp=disp, expected_db_identity=expected_db_identity, expected_bus_identity=expected_bus_identity, ctx=p2_ctx, verdicts=verdicts, plan=plan, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now)
             return True, [], legacy_marked
         except _PromotionAbortedError as exc:
             return False, exc.blockers, 0
-        except sqlite3.DatabaseError:
-            return False, ["db_corrupt_or_invalid"], 0
+        except DbSchemaDataError:
+            return False, ["db_schema_corrupt"], 0
+        except sqlite3.DatabaseError as exc:
+            return False, [classify_sqlite_error(exc)], 0
 
     if not bus_root.exists():
         ensure_private_dir(bus_root)
-    with layout.transaction(bus_root):
+    with layout.transaction(layout.state_dir), layout.transaction(bus_root):
         if not canonical_db.exists():
             try:
-                commit_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
                 reg_after, _wake_after = _check_phase2_env(layout, route, bus_root, p2_ctx)
+                commit_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
                 _check_proofs_fresh(route, verdicts, reg_after, commit_ts)
                 if plan.prior_route_state is not None or plan.prior_candidates:
                     raise _PromotionAbortedError(["concurrent_candidate_arrival"])
 
                 def _init_new_db(new_conn: sqlite3.Connection) -> None:
-                    with Tx(new_conn):
+                    with Tx(new_conn, exclusive=True):
                         ensure_schema_in_tx(new_conn)
                         for rname in VALID_ROUTES:
                             new_conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, commit_ts))
                         new_conn.execute("UPDATE routes SET mode = 'active', updated_at = ? WHERE route = ?", (commit_ts, route))
 
-                if publish_new_sqlite_atomic(bus_root, canonical_db, _init_new_db):
+                def _pre_link_guard() -> None:
+                    reg_link, _w = _check_phase2_env(layout, route, bus_root, p2_ctx)
+                    _check_proofs_fresh(route, verdicts, reg_link, _now_for_commit(base_ts, t0_mono, has_fixed_now))
+
+                if publish_new_sqlite_atomic(bus_root, canonical_db, _init_new_db, pre_link_check=_pre_link_guard):
                     return True, [], 0
             except _PromotionAbortedError as exc:
                 return False, exc.blockers, 0
-            except sqlite3.DatabaseError:
-                return False, ["db_corrupt_or_invalid"], 0
+            except sqlite3.DatabaseError as exc:
+                return False, [classify_sqlite_error(exc)], 0
         try:
-            w_conn = open_existing_sqlite_no_pragma(canonical_db)
+            w_conn = open_existing_sqlite_no_pragma(canonical_db, busy_timeout_ms=2500)
+        except DbBusyError:
+            return False, ["db_busy"], 0
+        except DbSchemaDataError:
+            return False, ["db_schema_corrupt"], 0
         except DbCorruptOrInvalidError:
             return False, ["db_corrupt_or_invalid"], 0
         except DbReadonlyAuxError:
             return False, ["db_readonly_aux_unavailable"], 0
         try:
-            legacy_marked = _commit_existing_db_tx(w_conn, threading.RLock(), layout, route, bus_root, canonical_db, expected_db_identity=None, ctx=p2_ctx, verdicts=verdicts, plan=plan, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now)
+            legacy_marked = _commit_existing_db_tx(w_conn, threading.RLock(), layout, route, bus_root, canonical_db, disp=None, expected_db_identity=None, expected_bus_identity=None, ctx=p2_ctx, verdicts=verdicts, plan=plan, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now)
+            enforce_private_db_mode(canonical_db)
             return True, [], legacy_marked
         except _PromotionAbortedError as exc:
             return False, exc.blockers, 0
-        except sqlite3.DatabaseError:
-            return False, ["db_corrupt_or_invalid"], 0
+        except DbSchemaDataError:
+            return False, ["db_schema_corrupt"], 0
+        except sqlite3.DatabaseError as exc:
+            return False, [classify_sqlite_error(exc)], 0
         finally:
             try: w_conn.close()
             except sqlite3.Error: pass
@@ -389,33 +415,38 @@ def _promote_two_phase(
 def promote_codex_route_cli(layout: StorageLayout, route: str, db_path: Path, *, now: float | None = None) -> tuple[bool, list[str], int]:
     """Promote a Codex route via CLI with zero writes when blocked."""
     return _promote_two_phase(
-        layout, route, db_path, conn=None, lock=None, expected_db_identity=None, adapters=None,
-        host_source=codex_host.resolve_approved_host_source(layout), explicit_policy=None,
-        explicit_policy_valid=True, now=now,
+        layout, route, db_path, disp=None, conn=None, lock=None, expected_db_identity=None, expected_bus_identity=None,
+        adapters=None, host_source=codex_host.resolve_approved_host_source(layout), probe_fn=None,
+        explicit_policy=None, explicit_policy_valid=True, now=now,
     )
 
 
 def promote_codex_route_dispatcher(disp: Any, route: str, *, now: float | None = None) -> int:
-    """Promote a Codex route on an open EventDispatcher with bound source and DB identity."""
-    if getattr(disp, "_closed", False) or getattr(disp, "conn", None) is None:
-        raise ValueError("EventDispatcher is closed")
+    """Promote a Codex route on an open EventDispatcher with bound conn, source, probe config, and inode."""
+    with disp._lock:
+        if getattr(disp, "_closed", False) or getattr(disp, "conn", None) is None:
+            raise ValueError("EventDispatcher is closed")
+        conn: sqlite3.Connection = disp.conn
+        expected_db_id = getattr(disp, "_db_identity", None)
+        expected_bus_id = getattr(disp, "_bus_root_identity", None)
+        clf = disp._codex_classifier
+        explicit_source: CodexHostSource | None = disp._host_source
     layout: StorageLayout = disp._layout
-    clf = disp._codex_classifier
     src_getter = getattr(clf, "underlying_source", None) if clf is not None else None
+    probe_fn = getattr(clf, "probe_for_promotion", None) if clf is not None else None
     clf_source: CodexHostSource | None = src_getter() if callable(src_getter) else None
-    explicit_source: CodexHostSource | None = disp._host_source
     approved_src = codex_host.resolve_approved_host_source(layout)
     extra: list[str] = []
-    source: CodexHostSource | None = clf_source if clf_source is not None else explicit_source
-    if approved_src is None or clf_source is None:
+    if approved_src is None or clf_source is None or explicit_source is None or not callable(probe_fn):
         extra.append("no_authoritative_host_source")
-    elif clf_source is not approved_src or (explicit_source is not None and explicit_source is not clf_source):
+    elif clf_source is not approved_src or explicit_source is not approved_src:
         extra.append("host_source_conflict")
     ok, blockers, legacy_marked = _promote_two_phase(
-        layout, route, disp.db_path, conn=disp.conn, lock=disp._lock,
-        expected_db_identity=getattr(disp, "_db_identity", None), adapters=disp._adapters,
-        host_source=source, explicit_policy=disp._explicit_codex_policy_arg,
-        explicit_policy_valid=disp._codex_policy_valid, now=now, extra_blockers=extra,
+        layout, route, disp.db_path, disp=disp, conn=conn, lock=disp._lock,
+        expected_db_identity=expected_db_id, expected_bus_identity=expected_bus_id,
+        adapters=disp._adapters, host_source=clf_source, probe_fn=probe_fn if callable(probe_fn) else None,
+        explicit_policy=disp._explicit_codex_policy_arg, explicit_policy_valid=disp._codex_policy_valid,
+        now=now, extra_blockers=extra,
     )
     if not ok:
         raise ValueError(f"Cannot promote {route!r} to active: {', '.join(blockers)}")

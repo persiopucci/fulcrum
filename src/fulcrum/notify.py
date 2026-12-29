@@ -94,12 +94,19 @@ def default_paths() -> dict[str, Path]:
 
 
 def load_config(path: Path | None) -> dict[str, Any]:
+    from fulcrum.codex_context import MAX_NOTIFY_BYTES, read_bounded_json
+
     cfg = dict(DEFAULTS)
-    if path and path.exists():
-        try:
-            cfg.update(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            log(f"config ignored ({path.name}): {exc}")
+    if path is None:
+        return cfg
+    decoded, exists, corrupt, _raw = read_bounded_json(path, max_bytes=MAX_NOTIFY_BYTES)
+    if not exists:
+        return cfg
+    if corrupt or not isinstance(decoded, dict):
+        log(f"config invalid ({path.name}): rejected by bounded loader")
+        cfg["_invalid_notify_config"] = True
+        return cfg
+    cfg.update(decoded)
     return cfg
 
 

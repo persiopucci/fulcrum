@@ -495,17 +495,19 @@ class CodexClassifierFn(Protocol):
 
 
 class _BoundCodexClassifier:
-    """Callable wrapper exposing aggregate telemetry and authoritative-source introspection."""
-    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None], layout: StorageLayout) -> None:
+    """Callable wrapper exposing aggregate telemetry, source binding, and matched promotion probes."""
+    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None], layout: StorageLayout, *, source: CodexHostSource | None = None, timeout_s: float = 1.0, max_age_s: float = 60.0, max_bytes: int = 8192, origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS, expected_local_host_id: str | None = None) -> None:
         self._fn, self._telemetry, self._source_getter, self._layout = fn, telemetry, source_getter, layout
+        self._source, self._timeout_s, self._max_age_s, self._max_bytes, self._origins, self._expected_local_host_id = source, timeout_s, max_age_s, max_bytes, origins, expected_local_host_id
     def __call__(self, address: str) -> CodexTargetKind: return self._fn(address)
     def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: return self._telemetry.snapshot(now=now)
     def underlying_source(self) -> CodexHostSource | None: return self._source_getter()
     def has_callable_source(self) -> bool: return callable(self._source_getter())
     def has_authoritative_source(self) -> bool:
-        src = self._source_getter()
-        approved = resolve_approved_host_source(self._layout)
+        src, approved = self._source_getter(), resolve_approved_host_source(self._layout)
         return bool(callable(src) and approved is not None and src is approved)
+    def probe_for_promotion(self, address: str, *, timeout_cap_s: float, now_fn: Callable[[], float]) -> ProbeVerdict:
+        return probe_codex_target_detailed(self._layout, address, source=self._source_getter(), timeout_s=min(float(self._timeout_s), float(timeout_cap_s)), max_age_s=self._max_age_s, max_bytes=self._max_bytes, approved_origins=self._origins, expected_local_host_id=self._expected_local_host_id, now_fn=now_fn)
 
 
 def probe_codex_target_detailed(
@@ -590,4 +592,4 @@ def build_codex_classifier(
         telemetry.record(v.kind, failure=v.failure, latency_ms=v.latency_ms, observed_at_epoch=v.valid_obs_epoch, valid_proof_at_epoch=v.valid_proof_epoch)
         return v.kind
 
-    return _BoundCodexClassifier(_classify, telemetry, _get_source, layout)
+    return _BoundCodexClassifier(_classify, telemetry, _get_source, layout, source=source, timeout_s=timeout_s, max_age_s=max_age_s, max_bytes=max_bytes, origins=origins, expected_local_host_id=expected_local_host_id)

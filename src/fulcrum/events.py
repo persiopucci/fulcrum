@@ -89,11 +89,15 @@ class EventDispatcher:
         self._inotify_fd: int | None = None
         self._extra_wake_fd: int | None = extra_wake_fd
         self._db_identity: tuple[int, int] | None = None
+        self._bus_root_identity: tuple[int, int] | None = None
         self._closed = False
         try:
             self.conn = open_private_sqlite(db_path)
             st = os.lstat(db_path)
             self._db_identity = (st.st_dev, st.st_ino)
+            if db_path.parent.name == "bus-v1":
+                pst = os.lstat(db_path.parent)
+                self._bus_root_identity = (pst.st_dev, pst.st_ino)
             self.conn.executescript(SCHEMA_SQL)
             ensure_ownership_schema(self.conn, self._lock)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
@@ -125,57 +129,52 @@ class EventDispatcher:
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None: self.close()
     def __del__(self) -> None: self.close()
     def _ensure_open(self) -> sqlite3.Connection:
-        if self._closed or self.conn is None:
-            raise ValueError("EventDispatcher is closed")
+        if self._closed or self.conn is None: raise ValueError("EventDispatcher is closed")
         return self.conn
     def _tx(self) -> Tx: return Tx(self._ensure_open(), self._lock)
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for attr in ("_wake_r", "_wake_w", "_inotify_fd"):
-            fd = getattr(self, attr, None)
-            setattr(self, attr, None)
-            if fd is not None:
-                try: os.close(fd)
-                except OSError: pass
-        if self.conn is not None:
-            conn, self.conn = self.conn, None
-            try: conn.close()
-            except (OSError, sqlite3.Error): pass
-
+        with self._lock:
+            if self._closed: return
+            self._closed = True
+            for attr in ("_wake_r", "_wake_w", "_inotify_fd"):
+                fd = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if fd is not None:
+                    try: os.close(fd)
+                    except OSError: pass
+            if self.conn is not None:
+                conn, self.conn = self.conn, None
+                try: conn.close()
+                except (OSError, sqlite3.Error): pass
     def signal_wake(self) -> None:
         wfd = self._wake_w
-        if self._closed or wfd is None:
-            return
-        try:
-            os.write(wfd, b"w")
+        if self._closed or wfd is None: return
+        try: os.write(wfd, b"w")
         except OSError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK): raise
 
+    def _check_bound_identity(self) -> None:
+        if self._db_identity is None or self.db_path.parent.name != "bus-v1": return
+        try:
+            cur_st, p_st = os.lstat(self.db_path), os.lstat(self.db_path.parent)
+            if (cur_st.st_dev, cur_st.st_ino) != self._db_identity or (self._bus_root_identity is not None and (p_st.st_dev, p_st.st_ino) != self._bus_root_identity):
+                raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+        except OSError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
     def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
-        self._ensure_open()
-        if route not in VALID_ROUTES:
-            raise ValueError(f"Unknown route {route!r}")
-        if mode not in ROUTE_MODES:
-            raise ValueError(f"Invalid mode {mode!r}")
+        with self._lock: self._ensure_open()
+        if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
+        if mode not in ROUTE_MODES: raise ValueError(f"Invalid mode {mode!r}")
         if mode == "active" and route in ("codex_local", "codex_remote"):
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
             promote_codex_route_dispatcher(self, route, now=now)
             return
+        if mode == "active":
+            from fulcrum.codex_context import inspect_notify_canonical_context
+            if not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         with self._tx():
-            conn = self._ensure_open()
-            ts = time.time() if now is None else float(now)
+            conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
             if mode == "active":
-                if self._db_identity is not None and self.db_path.parent.name == "bus-v1":
-                    try:
-                        cur_st = os.lstat(self.db_path)
-                        if (cur_st.st_dev, cur_st.st_ino) != self._db_identity:
-                            raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-                    except OSError as exc:
-                        raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
-                promote_route_to_active_tx(conn, route, ts, db_path=self.db_path)
+                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path); self._check_bound_identity()
             conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:

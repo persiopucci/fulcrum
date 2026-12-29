@@ -287,7 +287,7 @@ def test_d6_d8_d9_d10_d11_d12_edge_cases(env: StorageLayout, tmp_path: Path, mon
     snap = tel.snapshot(now=210.0)
     assert snap["last_observation_age_s"] == 110.0 and snap["last_valid_proof_age_s"] == 110.0
 
-    # D12: 800-byte non-SQLite file produces structured exit 1 db_corrupt_or_invalid across all 4 CLI paths.
+    # D12: 800-byte non-SQLite file produces structured exit 1 db_corrupt_or_invalid across all 5 CLI paths (including revert).
     bad_db = bus.root / "dispatch.sqlite3"
     bad_db.write_bytes(b"X" * 800)
     for args in (
@@ -295,6 +295,7 @@ def test_d6_d8_d9_d10_d11_d12_edge_cases(env: StorageLayout, tmp_path: Path, mon
         ["events", "routes", "--db", str(bad_db)],
         ["events", "dispatch-metrics", "--db", str(bad_db)],
         ["events", "set-mode", "codex_local", "active", "--db", str(bad_db), "--json"],
+        ["events", "revert", "agy_gui", "--db", str(bad_db)],
     ):
         assert cli_main(args) == 1
         parsed = json.loads(capsys.readouterr().out)

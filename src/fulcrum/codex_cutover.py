@@ -43,13 +43,14 @@ _HANDLED_REASONS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class PreparedPromotionPlan:
-    """Lock-free reconciliation plan verified and batch-applied inside BEGIN IMMEDIATE."""
+    """Lock-free reconciliation plan verified and batch-applied inside BEGIN EXCLUSIVE."""
 
     prior_route_state: tuple[str, float] | None
     prior_candidates: dict[int, tuple[int, str, str, str]]
-    fresh_candidates: tuple[tuple[int, int, str, str], ...]
+    fresh_candidates: tuple[tuple[int, int, str, str, float, float], ...]
     legacy_no_diag: tuple[tuple[int, int], ...]
     legacy_with_diag: tuple[tuple[str, int, int], ...]
+    fresh_window_s: float = 300.0
 
 
 def validate_canonical_bus_db(bus_root: Path, db_path: Path) -> Path:
@@ -104,7 +105,7 @@ def prepare_route_promotion_plan(
     """Precompute promotion reconciliation outside SQLite write locks."""
     history = read_notify_history(bus_root)
     prior_candidates: dict[int, tuple[int, str, str, str]] = {}
-    fresh_candidates: list[tuple[int, int, str, str]] = []
+    fresh_candidates: list[tuple[int, int, str, str, float, float]] = []
     legacy_no_diag: list[tuple[int, int]] = []
     legacy_with_diag: list[tuple[str, int, int]] = []
     acks_cache: dict[str, bool] = {}
@@ -117,13 +118,15 @@ def prepare_route_promotion_plan(
         reason = str(row["outcome_reason"])
         mid = str(row["message_id"])
         recipient = str(row["recipient"])
+        min_ts = min(float(row["persisted_at"]), float(row["created_at_epoch"]))
+        exp_ts = float(row["expires_at_epoch"])
         prior_candidates[row_id] = (own_ver, state, reason, recipient)
 
         might_be_fresh = (
             reason == ""
             and int(row["attempts"]) == 0
-            and float(row["expires_at_epoch"]) > ts
-            and ts - min(float(row["persisted_at"]), float(row["created_at_epoch"])) <= fresh_window_s
+            and exp_ts > ts
+            and ts - min_ts <= fresh_window_s
             and (mid, recipient) not in wake_claimed
             and not history.holds(mid, route)
         )
@@ -138,7 +141,7 @@ def prepare_route_promotion_plan(
             except ValueError:
                 has_box = False
             if has_box and verified_wake(bus_root, mid, recipient, ts, allow_broker=True) is not None:
-                fresh_candidates.append((row_id, own_ver, mid, recipient))
+                fresh_candidates.append((row_id, own_ver, mid, recipient, min_ts, exp_ts))
                 continue
 
         diag = _ack_diagnostic(bus_root, mid, recipient, _acks_dir_cache=acks_cache)
@@ -153,6 +156,7 @@ def prepare_route_promotion_plan(
         fresh_candidates=tuple(fresh_candidates),
         legacy_no_diag=tuple(legacy_no_diag),
         legacy_with_diag=tuple(legacy_with_diag),
+        fresh_window_s=float(fresh_window_s),
     )
 
 
@@ -167,19 +171,22 @@ def apply_route_promotion_plan_tx(
     active_codex_peers: frozenset[str],
     revoked_addresses: frozenset[str],
     wake_claimed: frozenset[tuple[str, str]],
-) -> int:
-    """Apply a precomputed reconciliation plan inside an active BEGIN IMMEDIATE transaction."""
+) -> tuple[int, list[tuple[int, float, float, str, str]]]:
+    """Apply a precomputed reconciliation plan inside an active BEGIN EXCLUSIVE transaction."""
     history = read_notify_history(bus_root)
     expected_kind = "local" if route == "codex_local" else ("durable" if route == "codex_remote" else None)
     queue_params: list[tuple[float, int, int]] = []
+    queued_fresh: list[tuple[int, float, float, str, str]] = []
     freeze_params: list[tuple[int, int]] = []
     legacy_no_diag = list(plan.legacy_no_diag)
     legacy_with_diag = list(plan.legacy_with_diag)
     acks_cache: dict[str, bool] = {}
 
-    for row_id, own_ver, mid, recipient in plan.fresh_candidates:
+    for row_id, own_ver, mid, recipient, min_ts, exp_ts in plan.fresh_candidates:
         still_fresh = (
-            (mid, recipient) not in wake_claimed
+            exp_ts > ts
+            and (ts - min_ts) <= plan.fresh_window_s
+            and (mid, recipient) not in wake_claimed
             and not history.holds(mid, route)
             and verified_wake(bus_root, mid, recipient, ts, allow_broker=True) is not None
         )
@@ -200,6 +207,7 @@ def apply_route_promotion_plan_tx(
                 freeze_params.append((row_id, own_ver))
                 continue
         queue_params.append((ts, row_id, own_ver))
+        queued_fresh.append((row_id, min_ts, exp_ts, mid, recipient))
 
     updated = 0
     if queue_params:
@@ -239,7 +247,7 @@ def apply_route_promotion_plan_tx(
         updated += cur.rowcount
     if updated != len(plan.prior_candidates):
         raise ValueError("Concurrent dispatch update during promotion")
-    return legacy_marked
+    return legacy_marked, queued_fresh
 
 
 def promote_route_to_active_tx(

@@ -91,17 +91,18 @@ CREATE TABLE IF NOT EXISTS observe_decisions (
 
 
 class Tx:
-    """Thread-safe immediate SQLite transaction context manager."""
+    """Thread-safe SQLite write transaction context manager (IMMEDIATE or EXCLUSIVE)."""
 
-    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock | None = None) -> None:
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock | None = None, *, exclusive: bool = False) -> None:
         self.conn = conn
         self.lock = lock
+        self._begin_sql = "BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE"
 
     def __enter__(self) -> None:
         if self.lock is not None:
             self.lock.acquire()
         try:
-            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(self._begin_sql)
         except Exception:
             if self.lock is not None:
                 self.lock.release()
@@ -412,12 +413,9 @@ def cli_events(
 ) -> int:
     """Handle `fulcrum events` read-only queries and explicit per-route mode changes."""
     from fulcrum.codex_context import (
-        DbCorruptOrInvalidError,
-        DbReadonlyAuxError,
-        inspect_notify_canonical_context,
-        open_existing_sqlite_no_pragma,
-        open_readonly_sqlite_no_aux,
-        publish_new_sqlite_atomic,
+        DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
+        classify_sqlite_error, enforce_private_db_mode, inspect_notify_canonical_context,
+        open_existing_sqlite_no_pragma, open_readonly_sqlite_no_aux, publish_new_sqlite_atomic,
     )
 
     def _emit_err(err: str, *, blockers: list[str] | None = None) -> int:
@@ -478,13 +476,13 @@ def cli_events(
                     return 0
             try:
                 conn = open_existing_sqlite_no_pragma(target_db)
-            except DbCorruptOrInvalidError:
-                return _emit_err("db_corrupt_or_invalid")
-            except DbReadonlyAuxError:
-                return _emit_err("db_readonly_aux_unavailable")
+            except DbBusyError: return _emit_err("db_busy")
+            except DbSchemaDataError: return _emit_err("db_schema_corrupt")
+            except DbCorruptOrInvalidError: return _emit_err("db_corrupt_or_invalid")
+            except DbReadonlyAuxError: return _emit_err("db_readonly_aux_unavailable")
             late_blocker: list[str] | None = None
             try:
-                with Tx(conn, lock):
+                with Tx(conn, lock, exclusive=(cmd == "set-mode" and mode == "active")):
                     if cmd == "set-mode" and mode == "active":
                         if not inspect_notify_canonical_context(layout):
                             late_blocker = ["non_canonical_bus_db"]
@@ -508,10 +506,10 @@ def cli_events(
                         conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                         cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
                         out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}
-            except ValueError:
-                return _emit_err("promotion_blocked", blockers=late_blocker or ["wake_state_corrupt"])
-            except sqlite3.DatabaseError:
-                return _emit_err("db_corrupt_or_invalid")
+                enforce_private_db_mode(target_db)
+            except ValueError: return _emit_err("promotion_blocked", blockers=late_blocker or ["wake_state_corrupt"])
+            except DbSchemaDataError: return _emit_err("db_schema_corrupt")
+            except sqlite3.DatabaseError as exc: return _emit_err(classify_sqlite_error(exc))
             finally:
                 try: conn.close()
                 except sqlite3.Error: pass
@@ -550,12 +548,10 @@ def cli_events(
 
     try:
         conn = open_readonly_sqlite_no_aux(target_db)
-    except DbCorruptOrInvalidError:
-        print(json.dumps({"ok": False, "error": "db_corrupt_or_invalid"}, indent=2, sort_keys=True))
-        return 1
-    except DbReadonlyAuxError:
-        print(json.dumps({"ok": False, "error": "db_readonly_aux_unavailable"}, indent=2, sort_keys=True))
-        return 1
+    except DbBusyError: return _emit_err("db_busy")
+    except DbSchemaDataError: return _emit_err("db_schema_corrupt")
+    except DbCorruptOrInvalidError: return _emit_err("db_corrupt_or_invalid")
+    except DbReadonlyAuxError: return _emit_err("db_readonly_aux_unavailable")
     try:
         conn.execute("BEGIN")
         modes = dict(default_modes)
@@ -573,8 +569,7 @@ def cli_events(
             return 0
         print(json.dumps(readiness, indent=2, sort_keys=True))
         return 0
-    except sqlite3.DatabaseError:
-        print(json.dumps({"ok": False, "error": "db_corrupt_or_invalid"}, indent=2, sort_keys=True))
-        return 1
+    except DbSchemaDataError: return _emit_err("db_schema_corrupt")
+    except sqlite3.DatabaseError as exc: return _emit_err(classify_sqlite_error(exc))
     finally:
         conn.close()
