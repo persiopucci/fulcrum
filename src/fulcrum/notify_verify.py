@@ -22,6 +22,10 @@ _MAX_ENV_BYTES = 256 * 1024
 
 def canonical_bus_root(inbox: Path, cfg: dict[str, Any]) -> Path:
     """Derive shared state exclusively from the inbox. Overrides must agree."""
+    from fulcrum.codex_context import resolve_raw_override_path
+
+    if "_invalid_notify_config" in cfg:
+        raise ValueError("Invalid notify configuration")
     state = inbox.parent.resolve()
     root = state / "bus-v1"
     if inbox.name != "inbox" or inbox.is_symlink() or root.is_symlink():
@@ -32,8 +36,10 @@ def canonical_bus_root(inbox: Path, cfg: dict[str, Any]) -> Path:
         raise ValueError("Expected canonical bus files")
     for name, expected in (("peers_file", peers), ("db", db), ("dispatch_db", db), ("state_dir", state)):
         value = cfg.get(name)
-        if value not in (None, "") and Path(value).expanduser().resolve() != expected:
-            raise ValueError(f"{name} is inconsistent with the inbox")
+        if value not in (None, ""):
+            resolved = resolve_raw_override_path(value)
+            if resolved is None or resolved != expected:
+                raise ValueError(f"{name} is inconsistent with the inbox")
     return root
 
 
@@ -48,7 +54,9 @@ def validate_notify_state(bus_root: Path, state: Path) -> None:
 
 
 def _read_bounded_regular(path: Path, max_bytes: int, *, root: Path | None = None) -> bytes:
-    """Walk from the trusted root, rejecting all symlinks and special files."""
+    """Walk from trusted root and delegate leaf read via inherited dir_fd to a child subprocess."""
+    from fulcrum.codex_sqlite import read_bounded_bytes_safe
+
     root = path.parent if root is None else root
     components = path.relative_to(root).parts
     if not components or ".." in components:
@@ -60,15 +68,19 @@ def _read_bounded_regular(path: Path, max_bytes: int, *, root: Path | None = Non
         for name in components[:-1]:
             fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
-        file_fd = os.open(components[-1], flags, dir_fd=fd)
-        stack.callback(os.close, file_fd)
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+        st = os.stat(components[-1], dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{path.name} is not a regular file")
-        with os.fdopen(file_fd, "rb", closefd=False) as stream:
-            data = stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError(f"{path.name} exceeds max bytes")
-    return data
+        if st.st_size > max_bytes:
+            raise ValueError(f"{path.name} exceeds max bytes")
+        raw, exists, invalid = read_bounded_bytes_safe(
+            path, max_bytes=max_bytes, reject_sqlite_magic=True, dir_fd=fd, leaf_name=components[-1], expected_stat=st,
+        )
+    if not exists:
+        raise FileNotFoundError(str(path))
+    if invalid or raw is None:
+        raise ValueError(f"{path.name} rejected by lock-safe reader")
+    return raw
 
 
 def read_envelope(inbox: Path, path: Path) -> dict[str, Any]:

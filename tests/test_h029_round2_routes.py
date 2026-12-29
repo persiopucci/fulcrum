@@ -14,6 +14,7 @@ from fulcrum.bus import Bus
 from fulcrum.codex_guard import verify_queued_codex_routes
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter
+from tests._codex_test_helpers import open_strict_codex_dispatcher, seed_route_mode_sql
 from fulcrum.storage import StorageLayout
 from fulcrum.wake import WakeQueue
 
@@ -24,7 +25,7 @@ SENDER = "agy:00000000-0000-4000-8000-000000000099"
 @pytest.fixture
 def bus(tmp_path, monkeypatch):
     monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
-    for key in ("FULCRUM_STATE_DIR", "FULCRUM_NOTIFY_STATE_DIR", "FULCRUM_CONFIG_DIR", "FULCRUM_CODEX_POLICY"):
+    for key in ("FULCRUM_STATE_DIR", "FULCRUM_NOTIFY_STATE_DIR", "FULCRUM_CONFIG_DIR", "FULCRUM_CODEX_POLICY", "FULCRUM_CODEX_SOCKET", "FULCRUM_CODEX_RESUME"):
         monkeypatch.delenv(key, raising=False)
     instance = Bus(StorageLayout.resolve())
     for addr in (TARGET, SENDER):
@@ -87,7 +88,10 @@ def test_worker_preserves_unclassified_observe(bus, monkeypatch, method):
 def test_unknown_freeze_checks_mode_and_version_at_write(bus, change):
     mid = _send(bus, broker=True)
     with EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _: "local") as disp:
-        disp.set_route_mode("codex_local", "observe" if change == "strict" else "active")
+        if change == "strict":
+            disp.set_route_mode("codex_local", "observe")
+        else:
+            seed_route_mode_sql(disp, "codex_local", "active")
         assert recover_signed_inbox(bus, disp) == 1
 
         def classify(_):
@@ -109,7 +113,7 @@ def test_same_route_conflicting_classifications_cannot_dispatch(bus, broker_kind
     adapter = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted", "ok"))
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": adapter},
                          codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(worker, "codex_remote", "active")
         recovered = []
 
         def classify(_):
@@ -132,18 +136,16 @@ def test_same_route_conflicting_classifications_cannot_dispatch(bus, broker_kind
 
 @pytest.mark.parametrize("stage", ["recovery", "cutover", "active", "known"])
 @pytest.mark.parametrize("delay", [1, 601])
-def test_v043_acceptance_survives_recovery_and_promotion(bus, stage, delay):
+def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage, delay):
     mid = _send(bus)
     now = time.time()
     state_file = notify.default_paths()["state"] / "state.json"
     state_file.parent.mkdir(parents=True)
     history = notify.new_state()
-    history["initialized"] = True
-    history["notified"][mid] = {"to": TARGET, "at": now, "status": "queue-accepted"}
+    history["initialized"], history["notified"][mid] = True, {"to": TARGET, "at": now, "status": "queue-accepted"}
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         codex_classifier=lambda _: "local") as disp:
+    with open_strict_codex_dispatcher(bus, monkeypatch, local_addrs=[TARGET], adapter=adapter) as disp:
         disp.set_route_mode("codex_local", "observe")
         if stage in ("cutover", "known"):
             assert recover_signed_inbox(bus, disp, now=now + delay)
@@ -160,12 +162,11 @@ def test_v043_acceptance_survives_recovery_and_promotion(bus, stage, delay):
 
 
 @pytest.mark.parametrize("artifact", ["recipient", "runtime", "ack", "corrupt", "uncertain"])
-def test_unsafe_cutover_evidence_is_held(bus, artifact):
+def test_unsafe_cutover_evidence_is_held(bus, monkeypatch, artifact):
     mid = _send(bus)
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         codex_classifier=lambda _: "local") as disp:
+    with open_strict_codex_dispatcher(bus, monkeypatch, local_addrs=[TARGET], adapter=adapter) as disp:
         disp.set_route_mode("codex_local", "observe")
         assert recover_signed_inbox(bus, disp) == 1
         box = Path(*TARGET.split(":"))
@@ -196,9 +197,8 @@ def test_unsafe_cutover_evidence_is_held(bus, artifact):
 def test_recovery_blocks_conflicting_existing_remote_row(bus, kind):
     calls = []
     remote = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted"))
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote},
-                         codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote}, codex_classifier=lambda _: "durable") as worker:
+        seed_route_mode_sql(worker, "codex_remote", "active")
         mid = _send(bus)
         assert recover_signed_inbox(bus, worker) == 1
         with EventDispatcher(worker.db_path, codex_classifier=lambda _: kind) as second:
@@ -210,9 +210,8 @@ def test_recovery_blocks_conflicting_existing_remote_row(bus, kind):
 def test_worker_waits_for_in_progress_broker_decision(bus):
     calls = []
     remote = CodexRemoteAdapter("synthetic", lambda _, item: calls.append(item) or AdapterResult("accepted"))
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote},
-                         codex_classifier=lambda _: "durable") as worker:
-        worker.set_route_mode("codex_remote", "active")
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_remote": remote}, codex_classifier=lambda _: "durable") as worker:
+        seed_route_mode_sql(worker, "codex_remote", "active")
         runs = []
 
         def classify(_):
@@ -230,10 +229,11 @@ def test_worker_waits_for_in_progress_broker_decision(bus):
             router.events.close()
 
 
-def test_promotion_uses_envelope_age_even_after_late_recovery(bus):
+def test_promotion_uses_envelope_age_even_after_late_recovery(bus, monkeypatch):
     mid = _send(bus)
     late = time.time() + 600
-    with EventDispatcher(bus.root / "dispatch.sqlite3", codex_classifier=lambda _: "local") as disp:
+    adapter = CodexDesktopAdapter(submitter=lambda _: AdapterResult("accepted", "ok"))
+    with open_strict_codex_dispatcher(bus, monkeypatch, local_addrs=[TARGET], adapter=adapter, now=late) as disp:
         disp.set_route_mode("codex_local", "observe")
         assert recover_signed_inbox(bus, disp, now=late) == 1
         disp.set_route_mode("codex_local", "active", now=late + 1)

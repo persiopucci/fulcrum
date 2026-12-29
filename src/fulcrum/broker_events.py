@@ -253,6 +253,7 @@ class BrokerEventsBridge:
                     codex_classifier=self.codex_classifier,
                     codex_policy=self.codex_policy,
                     remote_submitter_ready=self.remote_submitter_ready,
+                    layout=self.bus.layout,
                 )
             return self._disp
 

@@ -35,7 +35,7 @@ from fulcrum.codex_ownership import (
     read_legacy_lease_owner_ro,
 )
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode, parse_address
-from fulcrum.codex_queue import queue_notice
+from fulcrum.codex_queue import queue_notice, resolve_codex_queue_config
 from fulcrum.storage import StorageLayout
 
 RETRY_DELAYS = (15, 60)
@@ -107,9 +107,9 @@ def dispatch_codex(target, sender, message_id):
         "acknowledge the handled message with fulcrum-bus ack and use fulcrum-bus reply "
         "once only when a response is requested. Never auto-reply to a receipt or terminal reply."
     )
+    executable, sock_path, _resume = resolve_codex_queue_config()
     result = queue_notice(
-        os.environ.get("FULCRUM_CODEX_BIN", "~/.local/bin/codex"),
-        target.split(":", 1)[1], notice, socket_path=os.environ.get("FULCRUM_CODEX_SOCKET"),
+        executable, target.split(":", 1)[1], notice, socket_path=sock_path,
     )
     print(json.dumps(dict(event="codex_queue", to=target, message_id=message_id, **result)), flush=True)
     return result

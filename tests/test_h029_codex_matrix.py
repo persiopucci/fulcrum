@@ -17,7 +17,7 @@ from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter, DispatchTarget
 from fulcrum.storage import StorageLayout
 from fulcrum.wake import WakeQueue
-
+from tests._codex_test_helpers import seed_route_mode_sql
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
 DURABLE = "codex:00000000-0000-4000-8000-000000000022"
 UNKNOWN = "codex:00000000-0000-4000-8000-000000000033"
@@ -151,8 +151,8 @@ def test_h029_90_scenario_isolated_matrix(
     router.wakes = WakeQueue(bus, dispatch=_fake_legacy, codex_classifier=clf)
     disp = router.events._dispatcher()
     disp._adapters.update(_make_adapters(profile, worker_local_calls, worker_remote_calls, local_entries, remote_entries))
-    disp.set_route_mode("codex_local", local_mode)
-    disp.set_route_mode("codex_remote", remote_mode)
+    seed_route_mode_sql(disp, "codex_local", local_mode)
+    seed_route_mode_sql(disp, "codex_remote", remote_mode)
     out = router.route(SENDER, {"action": "send", "to": target, "body": "matrix", "correlation": "c-m", "wake": True})
     mid = out["delivered"][target]
     router.events.close()
@@ -252,7 +252,7 @@ def test_remote_adapter_partial_capability_holds_with_zero_entries(tmp_path: Pat
     disp = router.events._dispatcher()
     disp._adapters.update(_make_adapters(profile, lc, rc, le, re))
     try:
-        disp.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(disp, "codex_remote", "active")
         out = router.route(SENDER, {"action": "send", "to": DURABLE, "body": "partial", "correlation": "c-p", "wake": True})
         mid = out["delivered"][DURABLE]
         assert out["notification"] == "inbox"
@@ -283,7 +283,7 @@ def test_remote_transient_unavailable_retries_after_positive_capability(tmp_path
         submitter=_flaky_remote,
     )
     try:
-        disp.set_route_mode("codex_remote", "active")
+        seed_route_mode_sql(disp, "codex_remote", "active")
         t0 = time.time()
         out = router.route(SENDER, {"action": "send", "to": DURABLE, "body": "flaky", "correlation": "c-fl", "wake": True})
         mid = out["delivered"][DURABLE]

@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
+from fulcrum.codex_context import KNOWN_PROMOTION_BLOCKERS, parse_bounded_timeout, safe_expand_path
+
 VALID_ROUTES: tuple[str, ...] = (
     "codex_local",
     "codex_remote",
@@ -23,6 +25,7 @@ VALID_ROUTES: tuple[str, ...] = (
     "grok",
     "muse_mewie",
 )
+_VALID_MODES: frozenset[str] = frozenset({"legacy", "observe", "active"})
 
 
 def route_for_address(address: str, *, is_remote: bool = False, agy_mode: str = "gui") -> str:
@@ -96,6 +99,49 @@ class RouteAdapter(Protocol):
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None: ...
 
 
+@dataclass(frozen=True)
+class AdapterCapabilities:
+    """Side-effect-free readiness capabilities declared by a route adapter."""
+
+    route: str
+    authorized_submitter_ready: bool
+    pull_only: bool
+    supports_status_probe: bool
+
+
+def _safe_bool(fn: Callable[[], object]) -> bool:
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def _has_real_remote_submitter(adapter: Any) -> bool:
+    cur, seen = adapter, set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        check = getattr(cur, "has_authorized_submitter", None)
+        if callable(check):
+            return bool(check())
+        cur = getattr(cur, "_inner", None)
+    return False
+
+
+def resolve_adapter_capabilities(route: str, adapter: Any | None) -> AdapterCapabilities:
+    """Return route-bound capabilities for adapter, failing closed on mismatch or absence."""
+    pull_default = route in ("codex_remote", "agy_cli", "muse_mewie")
+    if adapter is None or getattr(adapter, "route_name", None) != route:
+        return AdapterCapabilities(route, False, pull_default, False)
+    cap_fn = getattr(adapter, "capabilities", None)
+    if callable(cap_fn):
+        res = cap_fn()
+        if isinstance(res, AdapterCapabilities) and res.route == route:
+            if route == "codex_remote" and not _has_real_remote_submitter(adapter):
+                return AdapterCapabilities(route, False, True, False)
+            return res
+    return AdapterCapabilities(route, False, pull_default, False)
+
+
 class CodexDesktopAdapter:
     """Local Codex Desktop route distinguishing busy sessions from native turn starts."""
 
@@ -105,15 +151,17 @@ class CodexDesktopAdapter:
         self,
         session_probe: Callable[[str], str] | None = None,
         submitter: Callable[[DispatchTarget], AdapterResult] | None = None,
+        transport_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._session_probe = session_probe
         self._submitter = submitter
+        self._transport_ready = transport_ready
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        ready = callable(self._submitter) and (True if self._transport_ready is None else _safe_bool(self._transport_ready))
+        return AdapterCapabilities(self.route_name, ready, False, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._session_probe is not None:
             state = self._session_probe(item.recipient)
             if state == "busy":
@@ -145,17 +193,15 @@ class CodexRemoteAdapter:
         """Return True iff both an authorized endpoint and callable submitter are configured."""
         return bool(self._endpoint and callable(self._submitter))
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
-        if not self._endpoint or self._submitter is None:
-            return AdapterResult(outcome="unavailable", reason="no_authorized_remote_endpoint")
-        return self._submitter(self._endpoint, item)
+    def capabilities(self) -> AdapterCapabilities:
+        ready = self.has_authorized_submitter()
+        return AdapterCapabilities(self.route_name, ready, not ready, False)
 
-    def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        return None
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
+        if not self._endpoint or self._submitter is None:
+            return AdapterResult("unavailable", "no_authorized_remote_endpoint")
+        return self._submitter(self._endpoint, item)
+    def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None: return None
 
 
 class AgyGuiAdapter:
@@ -171,11 +217,11 @@ class AgyGuiAdapter:
         self._socket_exists = socket_exists
         self._forwarder = forwarder
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        sock_ok = True if self._socket_exists is None else _safe_bool(self._socket_exists)
+        return AdapterCapabilities(self.route_name, bool(callable(self._forwarder) and sock_ok), False, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._socket_exists is not None and not self._socket_exists():
             return AdapterResult(outcome="pre_send_failed", reason="agy_sidecar_socket_missing")
         if self._forwarder is None:
@@ -196,21 +242,35 @@ class AgyCliAdapter:
         self,
         cli_endpoint: str | None = None,
         sender: Callable[[str, DispatchTarget], AdapterResult] | None = None,
+        endpoint_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._endpoint = cli_endpoint.strip() if cli_endpoint else ""
         self._sender = sender
+        self._endpoint_ready = endpoint_ready
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        ep_ok = True if self._endpoint_ready is None else _safe_bool(self._endpoint_ready)
+        ready = bool(self._endpoint and callable(self._sender) and ep_ok)
+        return AdapterCapabilities(self.route_name, ready, not ready, False)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._endpoint or self._sender is None:
             return AdapterResult(outcome="unavailable", reason="no_cli_endpoint_inbox_only")
         return self._sender(self._endpoint, item)
 
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
         return None
+
+
+def _parse_positive_timeout(raw: Any, default: float = 10.0) -> float | None:
+    return parse_bounded_timeout(raw, default=default, max_s=3600.0)
+
+
+def _read_bounded_secret(path: Path) -> bytes | None:
+    from fulcrum.codex_sqlite import read_bounded_bytes_safe
+
+    raw, exists, invalid = read_bounded_bytes_safe(path, max_bytes=4096, reject_sqlite_magic=True)
+    return raw if (exists and not invalid and raw is not None and len(raw) > 0) else None
 
 
 class GrokWebhookAdapter:
@@ -251,6 +311,11 @@ class GrokWebhookAdapter:
             return True
         return item.recipient.partition(":")[2] in self._grok_names
 
+    def capabilities(self) -> AdapterCapabilities:
+        tls_or_loop = callable(self._transport) or self._use_tls or self._host.lower() in ("127.0.0.1", "localhost", "::1")
+        ready = bool((self._host or callable(self._transport)) and tls_or_loop and self._secret is not None and len(self._secret) > 0)
+        return AdapterCapabilities(self.route_name, ready, False, False)
+
     @classmethod
     def from_notify_config(
         cls,
@@ -261,7 +326,10 @@ class GrokWebhookAdapter:
     ) -> GrokWebhookAdapter:
         """Build adapter matching fulcrum-notify HTTPS/Stripe-style receiver settings without exposing secrets."""
         grok_names = list(cfg["grok_names"]) if isinstance(cfg.get("grok_names"), list) else None
-        timeout_s = float(cfg.get("webhook_timeout") or 10.0)
+        parsed_to = _parse_positive_timeout(cfg.get("webhook_timeout"), 10.0)
+        if parsed_to is None:
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=10.0, max_batch=max_batch)
+        timeout_s = parsed_to
         raw_url = str(cfg.get("webhook_url") or "").strip()
         if not raw_url:
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
@@ -269,48 +337,29 @@ class GrokWebhookAdapter:
             endpoint = urlsplit(raw_url)
             host = (endpoint.hostname or "").strip()
             loopback = host.lower() in ("127.0.0.1", "localhost", "::1")
-            if (
-                (endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback))
-                or not host
-                or endpoint.username is not None
-                or endpoint.fragment
-                or endpoint.port == 0
-            ):
+            if (endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback)) or not host or endpoint.username is not None or endpoint.fragment or endpoint.port == 0:
                 raise ValueError("Invalid webhook endpoint")
-            port = int(endpoint.port or (443 if endpoint.scheme == "https" else 80))
-            path = (endpoint.path or "/") + (f"?{endpoint.query}" if endpoint.query else "")
+            port, path = int(endpoint.port or (443 if endpoint.scheme == "https" else 80)), (endpoint.path or "/") + (f"?{endpoint.query}" if endpoint.query else "")
         except (TypeError, ValueError, AttributeError):
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
 
-        secret_bytes: bytes | None = None
-        secret_cfg = str(cfg.get("secret_file") or "").strip()
+        secret_cfg_raw = cfg.get("secret_file")
+        if secret_cfg_raw is not None and not isinstance(secret_cfg_raw, str):
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
+        secret_cfg = (secret_cfg_raw or "").strip()
         if (not secret_cfg or secret_cfg == "~/.config/fulcrum/grok-webhook.secret") and secret_dir is not None:
-            secret_path = secret_dir / "grok-webhook.secret"
+            secret_path: Path | None = secret_dir / "grok-webhook.secret"
         elif secret_cfg:
-            secret_path = Path(secret_cfg).expanduser()
+            secret_path = safe_expand_path(secret_cfg)
         else:
-            secret_path = Path.home() / ".config" / "fulcrum" / "grok-webhook.secret"
-        try:
-            secret_bytes = secret_path.read_bytes()
-        except OSError:
-            secret_bytes = None
-        return cls(
-            host=host,
-            port=port,
-            path=path,
-            use_tls=(endpoint.scheme == "https"),
-            secret=secret_bytes,
-            timeout_s=timeout_s,
-            max_batch=max_batch,
-            wire_format="notify_v1",
-            grok_names=grok_names,
-        )
+            from fulcrum.storage import StorageLayout
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+            secret_path = StorageLayout.resolve().config_dir / "grok-webhook.secret"
+        if secret_path is None:
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
+        return cls(host=host, port=port, path=path, use_tls=(endpoint.scheme == "https"), secret=_read_bounded_secret(secret_path), timeout_s=timeout_s, max_batch=max_batch, wire_format="notify_v1", grok_names=grok_names)
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if not self._host and self._transport is None:
             return AdapterResult(outcome="pre_send_failed", reason="webhook_not_configured")
         if self._transport is None and not self._use_tls and self._host not in ("127.0.0.1", "localhost", "::1"):
@@ -442,9 +491,7 @@ class GrokWebhookAdapter:
         if rem <= 0:
             raise _ConnectTimeoutError("deadline_before_connect")
         conn_cls = http.client.HTTPSConnection if self._use_tls else http.client.HTTPConnection
-        kwargs: dict[str, Any] = {"timeout": rem}
-        if self._use_tls:
-            kwargs["context"] = ssl.create_default_context()
+        kwargs: dict[str, Any] = {"timeout": rem, **({"context": ssl.create_default_context()} if self._use_tls else {})}
         conn = conn_cls(self._host, self._port, **kwargs)
         try:
             try:
@@ -489,11 +536,12 @@ class MewieAdapter:
         self._socket_path = socket_path
         self._reader_active = reader_active
 
-    def dispatch(
-        self,
-        item: DispatchTarget,
-        batch: Sequence[DispatchTarget] | None = None,
-    ) -> AdapterResult:
+    def capabilities(self) -> AdapterCapabilities:
+        sock_ok = _safe_bool(lambda: self._socket_path is not None and self._socket_path.is_socket())
+        reader_ok = bool(callable(self._reader_active) and _safe_bool(self._reader_active))
+        return AdapterCapabilities(self.route_name, bool(sock_ok and reader_ok), not reader_ok, callable(self._reader_active))
+
+    def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
         if self._socket_path is not None and not self._socket_path.exists():
             return AdapterResult(outcome="pre_send_failed", reason="mewie_socket_absent")
         if self._reader_active is not None and self._reader_active():
@@ -501,29 +549,35 @@ class MewieAdapter:
         return AdapterResult(outcome="unavailable", reason="mewie_pull_only_waiting")
 
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        if self._reader_active is not None and self._reader_active():
-            return "accepted"
-        return None
+        return "accepted" if (self._reader_active is not None and self._reader_active()) else None
 
 
 def build_capabilities_matrix(
     route_modes: dict[str, str],
     simulated_proven: dict[str, bool] | None = None,
     real_proven: dict[str, bool] | None = None,
+    *,
+    adapters: dict[str, Any] | None = None,
+    codex_readiness: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return per-route capability rows keeping simulated vs real evidence separate."""
-    sim = simulated_proven or {}
-    real = real_proven or {}
+    """Return per-route capability rows keeping simulated, real, and readiness evidence separate."""
+    sim, real = simulated_proven or {}, real_proven or {}
+    r_routes = codex_readiness.get("routes", {}) if isinstance(codex_readiness, dict) else {}
+    src_ready_global = bool(codex_readiness.get("authoritative_source_ready", False)) if isinstance(codex_readiness, dict) else False
     rows: list[dict[str, Any]] = []
     for route in VALID_ROUTES:
         is_real = bool(real.get(route, False))
-        rows.append(
-            {
-                "route": route,
-                "mode": route_modes.get(route, "legacy"),
-                "simulated_verified": bool(sim.get(route, False)),
-                "real_verified": is_real,
-                "status": "verified" if is_real else "limited",
-            }
-        )
+        caps = resolve_adapter_capabilities(route, adapters.get(route) if adapters is not None else None)
+        r_info = r_routes.get(route, {}) if isinstance(r_routes, dict) else {}
+        is_codex = route in ("codex_local", "codex_remote")
+        raw_mode = route_modes.get(route, "legacy")
+        safe_mode = raw_mode if (isinstance(raw_mode, str) and raw_mode in _VALID_MODES) else "invalid"
+        raw_blockers = r_info.get("promotion_blockers", []) if isinstance(r_info, dict) else []
+        blockers: list[str] = []
+        if isinstance(raw_blockers, (list, tuple)):
+            for b in raw_blockers:
+                sb = b if (isinstance(b, str) and b in KNOWN_PROMOTION_BLOCKERS) else "promotion_blocked"
+                if sb not in blockers:
+                    blockers.append(sb)
+        rows.append({"route": route, "mode": safe_mode, "simulated_verified": bool(sim.get(route, False)), "real_verified": is_real, "status": "verified" if is_real else "limited", "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready, "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only, "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe, "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True, "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False, "promotion_blockers": blockers})
     return rows

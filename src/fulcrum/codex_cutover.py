@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, classify_codex_target, snapshot_wake_dispatch_state
+from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, WakeStateSnapshot, classify_codex_target, snapshot_wake_dispatch_state
+from fulcrum.codex_io import capture_sqlite_open_identities, lstat_file_sig, verify_bounded_transactions_alive
 from fulcrum.codex_ownership import ensure_ownership_schema
-from fulcrum.events_store import SCHEMA_SQL, Tx, init_default_routes, open_private_sqlite
+from fulcrum.codex_sqlite import parse_sqlite_float, parse_sqlite_int, validate_db_schema_and_types
 from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
+from fulcrum.events_store import SCHEMA_SQL, Tx, init_default_routes, open_private_sqlite
 from fulcrum.notify_history import read_notify_history
 from fulcrum.notify_verify import _read_bounded_regular, verified_wake
 
@@ -38,9 +43,25 @@ _HANDLED_REASONS: frozenset[str] = frozenset(
 )
 
 
+class WakeStateCorruptError(ValueError):
+    """Raised when wake-dispatch.json is unreadable or fails schema validation."""
+
+
+@dataclass(frozen=True)
+class PreparedPromotionPlan:
+    """Lock-free reconciliation plan verified and batch-applied inside BEGIN EXCLUSIVE."""
+
+    prior_route_state: tuple[str, float] | None
+    prior_candidates: dict[int, tuple[int, str, str, str, str, int, float, float, float]]
+    fresh_candidates: tuple[tuple[int, int, str, str, float, float], ...]
+    legacy_no_diag: tuple[tuple[int, int], ...]
+    legacy_with_diag: tuple[tuple[str, int, int], ...]
+    fresh_window_s: float = 300.0
+
+
 def validate_canonical_bus_db(bus_root: Path, db_path: Path) -> Path:
     """Reject any dispatch DB path other than the canonical <bus_root>/dispatch.sqlite3."""
-    expected = (bus_root.expanduser().resolve() / "dispatch.sqlite3")
+    expected = bus_root.expanduser().resolve() / "dispatch.sqlite3"
     actual = db_path.expanduser().resolve()
     if bus_root.is_symlink() or db_path.is_symlink() or actual != expected:
         raise ValueError(f"Non-canonical dispatch database path for bus root: {actual} != {expected}")
@@ -51,10 +72,21 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
-def _ack_diagnostic(bus_root: Path, mid: str, recipient: str) -> str:
+def _ack_diagnostic(bus_root: Path, mid: str, recipient: str, *, _acks_dir_cache: dict[str, bool] | None = None) -> str:
     """An empty or malformed artifact is grounds for retention, never proof of ACK."""
     try:
         rt, sid = recipient.split(":", 1)
+    except ValueError:
+        return ""
+    if _acks_dir_cache is not None:
+        key = f"{rt}/{sid}"
+        exists = _acks_dir_cache.get(key)
+        if exists is None:
+            exists = os.path.isdir(bus_root / "acks" / rt / sid)
+            _acks_dir_cache[key] = exists
+        if not exists:
+            return ""
+    try:
         data = _read_bounded_regular(bus_root / "acks" / rt / sid / f"{mid}.json", 262144, root=bus_root)
         ack = json.loads(data.decode("utf-8"))
         if isinstance(ack, dict) and isinstance(ack.get("receipt"), dict) and ack.get("signature"):
@@ -66,6 +98,213 @@ def _ack_diagnostic(bus_root: Path, mid: str, recipient: str) -> str:
     return "ack_artifact_unverified"
 
 
+def prepare_route_promotion_plan(
+    bus_root: Path,
+    route: str,
+    ts: float,
+    *,
+    prior_route_state: tuple[str, float] | None,
+    candidate_rows: list[dict[str, Any]],
+    wake_claimed: frozenset[tuple[str, str]],
+    fresh_window_s: float = 300.0,
+) -> PreparedPromotionPlan:
+    """Precompute promotion reconciliation outside SQLite write locks."""
+    history = read_notify_history(bus_root)
+    prior_candidates: dict[int, tuple[int, str, str, str, str, int, float, float, float]] = {}
+    fresh_candidates: list[tuple[int, int, str, str, float, float]] = []
+    legacy_no_diag: list[tuple[int, int]] = []
+    legacy_with_diag: list[tuple[str, int, int]] = []
+    acks_cache: dict[str, bool] = {}
+    inbox_cache: dict[str, bool] = {}
+
+    for row in candidate_rows:
+        row_id = int(row["id"])
+        own_ver = int(row.get("ownership_version", 0))
+        state = str(row["state"])
+        reason = str(row["outcome_reason"])
+        mid = str(row["message_id"])
+        recipient = str(row["recipient"])
+        attempts = int(row["attempts"])
+        persisted_at = float(row["persisted_at"])
+        created_at = float(row["created_at_epoch"])
+        min_ts = min(persisted_at, created_at)
+        exp_ts = float(row["expires_at_epoch"])
+        prior_candidates[row_id] = (own_ver, state, reason, recipient, mid, attempts, persisted_at, created_at, exp_ts)
+
+        might_be_fresh = (
+            reason == ""
+            and int(row["attempts"]) == 0
+            and exp_ts > ts
+            and ts - min_ts <= fresh_window_s
+            and (mid, recipient) not in wake_claimed
+            and not history.holds(mid, route)
+        )
+        if might_be_fresh:
+            try:
+                rt, sid = recipient.split(":", 1)
+                ikey = f"{rt}/{sid}"
+                has_box = inbox_cache.get(ikey)
+                if has_box is None:
+                    has_box = os.path.isdir(bus_root.parent / "inbox" / rt / sid)
+                    inbox_cache[ikey] = has_box
+            except ValueError:
+                has_box = False
+            if has_box and verified_wake(bus_root, mid, recipient, ts, allow_broker=True) is not None:
+                fresh_candidates.append((row_id, own_ver, mid, recipient, min_ts, exp_ts))
+                continue
+
+        diag = _ack_diagnostic(bus_root, mid, recipient, _acks_dir_cache=acks_cache)
+        if diag:
+            legacy_with_diag.append((diag, row_id, own_ver))
+        else:
+            legacy_no_diag.append((row_id, own_ver))
+
+    return PreparedPromotionPlan(
+        prior_route_state=prior_route_state,
+        prior_candidates=prior_candidates,
+        fresh_candidates=tuple(fresh_candidates),
+        legacy_no_diag=tuple(legacy_no_diag),
+        legacy_with_diag=tuple(legacy_with_diag),
+        fresh_window_s=float(fresh_window_s),
+    )
+
+
+def apply_route_promotion_plan_tx(
+    conn: sqlite3.Connection,
+    route: str,
+    ts: float,
+    *,
+    bus_root: Path,
+    plan: PreparedPromotionPlan,
+    verified_codex_kinds: dict[str, str],
+    active_codex_peers: frozenset[str],
+    revoked_addresses: frozenset[str],
+    wake_claimed: frozenset[tuple[str, str]],
+) -> tuple[int, list[tuple[int, float, float, str, str]]]:
+    """Apply a precomputed reconciliation plan inside an active BEGIN EXCLUSIVE transaction."""
+    history = read_notify_history(bus_root)
+    expected_kind = "local" if route == "codex_local" else ("durable" if route == "codex_remote" else None)
+    queue_params: list[tuple[float, int, int]] = []
+    queued_fresh: list[tuple[int, float, float, str, str]] = []
+    freeze_params: list[tuple[int, int]] = []
+    legacy_no_diag = list(plan.legacy_no_diag)
+    legacy_with_diag = list(plan.legacy_with_diag)
+    acks_cache: dict[str, bool] = {}
+
+    for row_id, own_ver, mid, recipient, min_ts, exp_ts in plan.fresh_candidates:
+        still_fresh = (
+            exp_ts > ts
+            and (ts - min_ts) <= plan.fresh_window_s
+            and (mid, recipient) not in wake_claimed
+            and not history.holds(mid, route)
+            and verified_wake(bus_root, mid, recipient, ts, allow_broker=True) is not None
+        )
+        if not still_fresh:
+            diag = _ack_diagnostic(bus_root, mid, recipient, _acks_dir_cache=acks_cache)
+            if diag:
+                legacy_with_diag.append((diag, row_id, own_ver))
+            else:
+                legacy_no_diag.append((row_id, own_ver))
+            continue
+        if expected_kind is not None:
+            kind = verified_codex_kinds.get(recipient, "unknown")
+            disallowed_peer = (
+                recipient in revoked_addresses
+                or (route == "codex_local" and recipient not in active_codex_peers)
+            )
+            if kind != expected_kind or disallowed_peer:
+                freeze_params.append((row_id, own_ver))
+                continue
+        queue_params.append((ts, row_id, own_ver))
+        queued_fresh.append((row_id, min_ts, exp_ts, mid, recipient))
+
+    updated = 0
+    if queue_params:
+        cur = conn.executemany(
+            "UPDATE dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?), "
+            "ownership_version = ownership_version + 1 "
+            "WHERE id = ? AND lease_owner = '' AND ownership_version = ?",
+            queue_params,
+        )
+        updated += cur.rowcount
+    if freeze_params:
+        cur = conn.executemany(
+            "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
+            "next_retry_at = NULL, ownership_version = ownership_version + 1 "
+            "WHERE id = ? AND lease_owner = '' AND ownership_version = ?",
+            freeze_params,
+        )
+        updated += cur.rowcount
+    legacy_marked = 0
+    if legacy_no_diag:
+        cur = conn.executemany(
+            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+            "ownership_version = ownership_version + 1 "
+            "WHERE id = ? AND lease_owner = '' AND ownership_version = ?",
+            legacy_no_diag,
+        )
+        legacy_marked += cur.rowcount
+        updated += cur.rowcount
+    if legacy_with_diag:
+        cur = conn.executemany(
+            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
+            "last_error = ?, ownership_version = ownership_version + 1 "
+            "WHERE id = ? AND lease_owner = '' AND ownership_version = ?",
+            legacy_with_diag,
+        )
+        legacy_marked += cur.rowcount
+        updated += cur.rowcount
+    if updated != len(plan.prior_candidates):
+        raise ValueError("Concurrent dispatch update during promotion")
+    return legacy_marked, queued_fresh
+
+
+def check_non_codex_active_guard_fenced(
+    layout: Any, bus_root: Path, route: str, *,
+    expected_wake_digest: str | None = None, snap_fn: Any = None,
+) -> list[str]:
+    """Bracket notify.json and wake-dispatch.json reads with pure lstat_file_sig fences (R7-03)."""
+    from fulcrum.codex_context import inspect_notify_canonical_context
+    wake_p, notify_p = bus_root / "wake-dispatch.json", layout.config_dir / "notify.json"
+    sig_wake_1, sig_notify_1 = lstat_file_sig(wake_p), lstat_file_sig(notify_p)
+    if not inspect_notify_canonical_context(layout):
+        return ["non_canonical_bus_db"]
+    if route in WAKE_RECEIPT_ROUTES:
+        wake_snap = (snap_fn or snapshot_wake_dispatch_state)(wake_p)
+        if wake_snap.corrupt:
+            return ["wake_state_corrupt"]
+        if expected_wake_digest is not None and wake_snap.digest != expected_wake_digest:
+            return ["wake_state_changed"]
+    if lstat_file_sig(notify_p) != sig_notify_1:
+        return ["non_canonical_bus_db"]
+    if route in WAKE_RECEIPT_ROUTES and lstat_file_sig(wake_p) != sig_wake_1:
+        return ["wake_state_changed"]
+    return []
+
+
+def verify_non_codex_post_chmod(
+    layout: Any, db_path: Path, route: str,
+    expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None,
+    wake_before: WakeStateSnapshot | None,
+) -> None:
+    """Re-verify flock liveness FIRST, then chmod, wake digest, notify context, lstat fence, and DB identity/0600 (R8-04)."""
+    from fulcrum.codex_context import enforce_private_db_mode, verify_private_db_mode_and_identity
+    verify_bounded_transactions_alive()
+    enforce_private_db_mode(db_path, expected_db_id=expected_db_id, expected_bus_id=expected_bus_id)
+    blockers = check_non_codex_active_guard_fenced(
+        layout, db_path.parent, route,
+        expected_wake_digest=(wake_before.digest if wake_before is not None else None),
+        snap_fn=snapshot_wake_dispatch_state,
+    )
+    if blockers:
+        raise WakeStateCorruptError(blockers[0]) if blockers[0] == "wake_state_corrupt" else ValueError(blockers[0])
+    if not verify_private_db_mode_and_identity(db_path, expected_db_id, expected_bus_id):
+        raise ValueError("non_canonical_bus_db")
+
+
+__all__ = ["capture_sqlite_open_identities", "check_non_codex_active_guard_fenced", "verify_non_codex_post_chmod"]
+
+
 def promote_route_to_active_tx(
     conn: sqlite3.Connection,
     route: str,
@@ -73,16 +312,19 @@ def promote_route_to_active_tx(
     *,
     db_path: Path,
     fresh_window_s: float = 300.0,
+    codex_classifier: Callable[[str], str] | None = None,
+    verified_codex_kinds: dict[str, str] | None = None,
+    active_codex_peers: frozenset[str] | None = None,
+    revoked_addresses: frozenset[str] | None = None,
+    wake_snap: WakeStateSnapshot | None = None,
 ) -> int:
-    """Promote route to active inside an existing BEGIN IMMEDIATE transaction.
-
-    Blocks dependent routes if wake-dispatch.json is corrupt. Marks historical, expired,
-    retried, claimed, or missing-envelope pre-cutover rows legacy_owned while
-    leaving fresh unowned live signed deliveries runnable for the active worker.
-    """
-    snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
+    """Promote route to active inside an existing BEGIN IMMEDIATE transaction."""
+    snap = wake_snap if wake_snap is not None else snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
     if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
-        raise ValueError("Cannot promote route to active while wake-dispatch.json is corrupt")
+        raise WakeStateCorruptError("Cannot promote route to active while wake-dispatch.json is corrupt")
+    if route in ("codex_local", "codex_remote") and verified_codex_kinds is None and codex_classifier is None:
+        raise ValueError(f"Cannot promote {route!r} to active without verified Codex host proof")
+    validate_db_schema_and_types(conn)
     rows = conn.execute(
         "SELECT id, message_id, recipient, outcome_reason, attempts, persisted_at, created_at_epoch, expires_at_epoch "
         "FROM dispatches WHERE route = ? AND state IN ('persisted', 'queued') "
@@ -90,21 +332,45 @@ def promote_route_to_active_tx(
         (route,),
     ).fetchall()
     history = read_notify_history(db_path.parent)
+    expected_kind = "local" if route == "codex_local" else ("durable" if route == "codex_remote" else None)
     legacy_marked = 0
+    acks_cache: dict[str, bool] = {}
     for row in rows:
-        row_id = int(row["id"])
+        row_id = parse_sqlite_int(row["id"])
         mid = str(row["message_id"])
         recipient = str(row["recipient"])
+        attempts = parse_sqlite_int(row["attempts"])
+        persisted_at = parse_sqlite_float(row["persisted_at"])
+        created_at = parse_sqlite_float(row["created_at_epoch"])
+        expires_at = parse_sqlite_float(row["expires_at_epoch"])
         is_fresh_unowned = (
             str(row["outcome_reason"]) == ""
-            and int(row["attempts"]) == 0
-            and float(row["expires_at_epoch"]) > ts
-            and ts - min(float(row["persisted_at"]), float(row["created_at_epoch"])) <= fresh_window_s
+            and attempts == 0
+            and expires_at > ts
+            and ts - min(persisted_at, created_at) <= fresh_window_s
             and (mid, recipient) not in snap.claimed
             and not history.holds(mid, route)
             and verified_wake(db_path.parent, mid, recipient, ts, allow_broker=True) is not None
         )
         if is_fresh_unowned:
+            if expected_kind is not None:
+                if verified_codex_kinds is not None:
+                    kind = verified_codex_kinds.get(recipient, "unknown")
+                else:
+                    assert codex_classifier is not None
+                    kind = classify_codex_target(recipient, codex_classifier=codex_classifier)
+                disallowed_peer = (
+                    (revoked_addresses is not None and recipient in revoked_addresses)
+                    or (route == "codex_local" and active_codex_peers is not None and recipient not in active_codex_peers)
+                )
+                if kind != expected_kind or disallowed_peer:
+                    conn.execute(
+                        "UPDATE dispatches SET state = 'persisted', outcome_reason = 'codex_target_ambiguous', "
+                        "next_retry_at = NULL, ownership_version = ownership_version + 1 "
+                        "WHERE id = ? AND lease_owner = ''",
+                        (row_id,),
+                    )
+                    continue
             conn.execute(
                 "UPDATE dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?), "
                 "ownership_version = ownership_version + 1 WHERE id = ? AND lease_owner = ''",
@@ -115,7 +381,7 @@ def promote_route_to_active_tx(
             "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL, "
             "last_error = COALESCE(NULLIF(?, ''), last_error), "
             "ownership_version = ownership_version + 1 WHERE id = ? AND lease_owner = ''",
-            (_ack_diagnostic(db_path.parent, mid, recipient), row_id),
+            (_ack_diagnostic(db_path.parent, mid, recipient, _acks_dir_cache=acks_cache), row_id),
         )
         legacy_marked += cur.rowcount
     return legacy_marked

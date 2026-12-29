@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -73,8 +71,9 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        conn.close()
+    except BaseException:
+        try: conn.close()
+        except sqlite3.Error: pass
         raise
     return conn
 
@@ -214,26 +213,15 @@ def _validate_wake_state_data(data: object) -> dict[str, dict[str, object]] | No
 
 
 def _read_wake_dispatch_bytes(wake_state_path: Path) -> tuple[bytes | None, dict[str, dict[str, object]] | None]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(wake_state_path, flags)
-    except FileNotFoundError:
+    from fulcrum.codex_sqlite import read_bounded_bytes_safe
+
+    raw_bytes, exists, invalid = read_bounded_bytes_safe(
+        wake_state_path, max_bytes=_MAX_WAKE_STATE_BYTES, reject_sqlite_magic=True,
+    )
+    if not exists:
         return b"", {}
-    except OSError:
+    if invalid or raw_bytes is None:
         return None, None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read(_MAX_WAKE_STATE_BYTES + 1)
-    except OSError:
-        return None, None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw_bytes) > _MAX_WAKE_STATE_BYTES:
-        return raw_bytes, None
     try:
         raw = raw_bytes.decode("utf-8")
         data = json.loads(

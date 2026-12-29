@@ -15,6 +15,7 @@ from typing import Any
 from fulcrum.broker_events import EVENTS_WAKE_SOCKET, recover_signed_inbox
 from fulcrum.codex_cutover import validate_canonical_bus_db
 from fulcrum.codex_host import build_codex_classifier, resolve_codex_policy
+from fulcrum.codex_queue import is_codex_queue_transport_ready
 from fulcrum.events import EventDispatcher, run_cli_events
 from fulcrum.events_adapters import (
     AdapterResult,
@@ -93,14 +94,32 @@ def build_live_adapters(
         finally:
             codex_lock.release()
 
+    def _agy_cli_ready() -> bool:
+        if not cli_ep:
+            return False
+        gui_raw = os.environ.get("FULCRUM_AGY_SOCKET", "").strip()
+        try:
+            ep_path = Path(cli_ep).expanduser()
+            if not ep_path.is_absolute() or not ep_path.is_socket():
+                return False
+            if gui_raw and ep_path.resolve() == Path(gui_raw).expanduser().resolve():
+                return False
+            return True
+        except (OSError, RuntimeError):
+            return False
+
     cli_ep = os.environ.get("FULCRUM_AGY_CLI_SOCKET", "").strip() or None
     remote_ep = os.environ.get("FULCRUM_CODEX_REMOTE_ENDPOINT", "").strip() or None
     mewie_sock = Path(os.environ.get("FULCRUM_MEWIE_SOCKET", "/run/fulcrum/mewie.sock")).expanduser()
 
     return {
         "agy_gui": AgyGuiAdapter(socket_exists=_agy_socket_ready, forwarder=_agy_forward),
-        "agy_cli": AgyCliAdapter(cli_endpoint=cli_ep, sender=_agy_cli_forward if cli_ep else None),
-        "codex_local": CodexDesktopAdapter(submitter=_codex_submit),
+        "agy_cli": AgyCliAdapter(
+            cli_endpoint=cli_ep,
+            sender=_agy_cli_forward if cli_ep else None,
+            endpoint_ready=_agy_cli_ready,
+        ),
+        "codex_local": CodexDesktopAdapter(submitter=_codex_submit, transport_ready=is_codex_queue_transport_ready),
         "codex_remote": CodexRemoteAdapter(authorized_endpoint=remote_ep),
         "grok": GrokWebhookAdapter.from_notify_config(cfg, secret_dir=layout.config_dir, max_batch=8),
         "muse_mewie": MewieAdapter(socket_path=mewie_sock, reader_active=None),
@@ -183,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_wake_fd=wake_sock.fileno(),
             codex_classifier=build_codex_classifier(layout),
             codex_policy=resolve_codex_policy(layout),
+            layout=layout,
         )
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)

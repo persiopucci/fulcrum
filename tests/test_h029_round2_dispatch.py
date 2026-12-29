@@ -13,7 +13,7 @@ from fulcrum.codex_guard import snapshot_wake_dispatch_state
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, DispatchTarget
 from fulcrum.events_store import Tx
-
+from tests._codex_test_helpers import seed_route_mode_sql
 SENDER = "agy:00000000-0000-4000-8000-000000000099"
 
 
@@ -63,7 +63,7 @@ def test_p14_receipt_rechecked_at_each_effect(tmp_path: Path, route: str, change
     with EventDispatcher(
         tmp_path / "dispatch.sqlite3", adapters={route: collector}, codex_classifier=lambda _: "local"
     ) as disp:
-        disp.set_route_mode(route, "active")
+        seed_route_mode_sql(disp, route, "active")
         first, second = (_enqueue(disp, n, route) for n in (1, 2))
         assert disp.run_once(now=100) == 1
         assert collector.seen == [first]
@@ -108,7 +108,7 @@ def test_p22_recheck_each_effect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         tmp_path / "dispatch.sqlite3", adapters={route: collector},
         is_revoked=revoked.__contains__, codex_classifier=lambda _: "local"
     ) as disp:
-        disp.set_route_mode(route, "active", now=100)
+        seed_route_mode_sql(disp, route, "active", now=100)
         first, second = (_enqueue(disp, n, route) for n in (1, 2))
         assert disp.run_once(now=100) == 1
         assert collector.seen == [first]
@@ -139,7 +139,7 @@ def test_p22_stale_finalizer_cannot_write(tmp_path: Path, outcome: str, change: 
     with EventDispatcher(
         tmp_path / "dispatch.sqlite3", adapters={"codex_local": Stale()}, codex_classifier=lambda _: "local"
     ) as disp:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         target = _enqueue(disp, 1)
         assert disp.run_once(now=100) == 1
         rec = disp.get_record(target.message_id, target.recipient)
@@ -163,7 +163,7 @@ def test_p22_expiry_after_writer_wait(tmp_path: Path, monkeypatch: pytest.Monkey
     with EventDispatcher(
         tmp_path / "dispatch.sqlite3", adapters={"codex_local": collector}, codex_classifier=lambda _: "local"
     ) as disp:
-        disp.set_route_mode("codex_local", "active")
+        seed_route_mode_sql(disp, "codex_local", "active")
         target = _enqueue(disp, 1)
         monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock))
         monkeypatch.setattr(Tx, "__enter__", delayed_enter)
@@ -181,7 +181,7 @@ def test_n2_grok_ignores_local_corruption(tmp_path: Path, monkeypatch: pytest.Mo
         tmp_path / "dispatch.sqlite3", adapters=dict.fromkeys(routes, collector), codex_classifier=lambda _: "local"
     ) as disp:
         for route in routes:
-            disp.set_route_mode(route, "active")
+            seed_route_mode_sql(disp, route, "active")
         agy, codex, grok = (_enqueue(disp, n, route) for n, route in enumerate(routes, 1))
         reserve = disp._reserve_batch
 

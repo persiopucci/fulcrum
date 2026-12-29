@@ -24,9 +24,12 @@ from fulcrum.notify import Effects, new_state, run_cycle
 from fulcrum.notify_plan import plan, scan
 from fulcrum.storage import StorageLayout
 from fulcrum.wake import dispatch_antigravity
+from tests._codex_test_helpers import configure_strict_codex_readiness, seed_route_mode_sql
 
 
 def _setup_env(tmp_path: Path, monkeypatch) -> StorageLayout:
+    for key in ("FULCRUM_CODEX_POLICY", "FULCRUM_CODEX_BIN", "FULCRUM_CODEX_SOCKET", "FULCRUM_CODEX_RESUME"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
     monkeypatch.setenv("FULCRUM_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("FULCRUM_CONFIG_DIR", str(tmp_path / "config"))
@@ -70,6 +73,7 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
         assert len(wake_calls) == 2
 
         # 3. Switch codex_local -> 'active' via CLI: pre-cutover unacked m2 becomes legacy_owned (0 replay!).
+        configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[codex])
         assert cli_main(["events", "set-mode", "codex_local", "active"]) == 0
         r3 = router.route(sender, {"action": "send", "to": codex, "body": "Active phase", "correlation": "c-act"})
         m3 = r3["delivered"][codex]
@@ -255,7 +259,7 @@ def test_starvation_cross_corr_fifo_and_agy_cli_isolation(tmp_path: Path, monkey
         codex_classifier=lambda _a: "local",
     )
     try:
-        disp.set_route_mode("codex_local", "active", now=100.0)
+        seed_route_mode_sql(disp, "codex_local", "active", now=100.0)
         # Jammed recipient C1 with an attempting row + 300 queued rows behind it.
         c1 = "codex:00000000-0000-4000-8000-000000000101"
         c2 = "codex:00000000-0000-4000-8000-000000000102"
