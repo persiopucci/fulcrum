@@ -12,9 +12,8 @@ from fulcrum import events
 from fulcrum.codex_guard import snapshot_wake_dispatch_state
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, DispatchTarget
-from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.events_store import Tx
-
+from tests._codex_test_helpers import seed_route_mode_sql
 SENDER = "agy:00000000-0000-4000-8000-000000000099"
 
 

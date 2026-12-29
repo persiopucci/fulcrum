@@ -13,6 +13,7 @@ from typing import Any
 
 from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, classify_codex_target, snapshot_wake_dispatch_state
 from fulcrum.codex_ownership import ensure_ownership_schema
+from fulcrum.codex_sqlite import parse_sqlite_float, parse_sqlite_int, validate_db_schema_and_types
 from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
 from fulcrum.events_store import SCHEMA_SQL, Tx, init_default_routes, open_private_sqlite
 from fulcrum.notify_history import read_notify_history
@@ -41,12 +42,16 @@ _HANDLED_REASONS: frozenset[str] = frozenset(
 )
 
 
+class WakeStateCorruptError(ValueError):
+    """Raised when wake-dispatch.json is unreadable or fails schema validation."""
+
+
 @dataclass(frozen=True)
 class PreparedPromotionPlan:
     """Lock-free reconciliation plan verified and batch-applied inside BEGIN EXCLUSIVE."""
 
     prior_route_state: tuple[str, float] | None
-    prior_candidates: dict[int, tuple[int, str, str, str]]
+    prior_candidates: dict[int, tuple[int, str, str, str, str, int, float, float, float]]
     fresh_candidates: tuple[tuple[int, int, str, str, float, float], ...]
     legacy_no_diag: tuple[tuple[int, int], ...]
     legacy_with_diag: tuple[tuple[str, int, int], ...]
@@ -104,7 +109,7 @@ def prepare_route_promotion_plan(
 ) -> PreparedPromotionPlan:
     """Precompute promotion reconciliation outside SQLite write locks."""
     history = read_notify_history(bus_root)
-    prior_candidates: dict[int, tuple[int, str, str, str]] = {}
+    prior_candidates: dict[int, tuple[int, str, str, str, str, int, float, float, float]] = {}
     fresh_candidates: list[tuple[int, int, str, str, float, float]] = []
     legacy_no_diag: list[tuple[int, int]] = []
     legacy_with_diag: list[tuple[str, int, int]] = []
@@ -118,9 +123,12 @@ def prepare_route_promotion_plan(
         reason = str(row["outcome_reason"])
         mid = str(row["message_id"])
         recipient = str(row["recipient"])
-        min_ts = min(float(row["persisted_at"]), float(row["created_at_epoch"]))
+        attempts = int(row["attempts"])
+        persisted_at = float(row["persisted_at"])
+        created_at = float(row["created_at_epoch"])
+        min_ts = min(persisted_at, created_at)
         exp_ts = float(row["expires_at_epoch"])
-        prior_candidates[row_id] = (own_ver, state, reason, recipient)
+        prior_candidates[row_id] = (own_ver, state, reason, recipient, mid, attempts, persisted_at, created_at, exp_ts)
 
         might_be_fresh = (
             reason == ""
@@ -265,9 +273,10 @@ def promote_route_to_active_tx(
     """Promote route to active inside an existing BEGIN IMMEDIATE transaction."""
     snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
     if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
-        raise ValueError("Cannot promote route to active while wake-dispatch.json is corrupt")
+        raise WakeStateCorruptError("Cannot promote route to active while wake-dispatch.json is corrupt")
     if route in ("codex_local", "codex_remote") and verified_codex_kinds is None and codex_classifier is None:
         raise ValueError(f"Cannot promote {route!r} to active without verified Codex host proof")
+    validate_db_schema_and_types(conn)
     rows = conn.execute(
         "SELECT id, message_id, recipient, outcome_reason, attempts, persisted_at, created_at_epoch, expires_at_epoch "
         "FROM dispatches WHERE route = ? AND state IN ('persisted', 'queued') "
@@ -279,14 +288,18 @@ def promote_route_to_active_tx(
     legacy_marked = 0
     acks_cache: dict[str, bool] = {}
     for row in rows:
-        row_id = int(row["id"])
+        row_id = parse_sqlite_int(row["id"])
         mid = str(row["message_id"])
         recipient = str(row["recipient"])
+        attempts = parse_sqlite_int(row["attempts"])
+        persisted_at = parse_sqlite_float(row["persisted_at"])
+        created_at = parse_sqlite_float(row["created_at_epoch"])
+        expires_at = parse_sqlite_float(row["expires_at_epoch"])
         is_fresh_unowned = (
             str(row["outcome_reason"]) == ""
-            and int(row["attempts"]) == 0
-            and float(row["expires_at_epoch"]) > ts
-            and ts - min(float(row["persisted_at"]), float(row["created_at_epoch"])) <= fresh_window_s
+            and attempts == 0
+            and expires_at > ts
+            and ts - min(persisted_at, created_at) <= fresh_window_s
             and (mid, recipient) not in snap.claimed
             and not history.holds(mid, route)
             and verified_wake(db_path.parent, mid, recipient, ts, allow_broker=True) is not None

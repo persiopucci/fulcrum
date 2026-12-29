@@ -17,8 +17,9 @@ from fulcrum import codex_host
 from fulcrum.codex_context import (
     MAX_NOTIFY_BYTES, DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
     RegistrySnapshot, classify_sqlite_error, inspect_notify_canonical_context, load_registry_snapshot,
-    open_readonly_sqlite_no_aux, parse_bounded_timeout, parse_sqlite_float, parse_sqlite_int,
+    open_readonly_sqlite_no_aux, parse_bounded_timeout, parse_sqlite_int,
     read_bounded_bytes, read_bounded_json, safe_expand_path, safe_resolve_path,
+    validate_db_schema_and_types,
 )
 from fulcrum.codex_guard import snapshot_wake_dispatch_state
 from fulcrum.codex_host import (
@@ -107,18 +108,17 @@ def _inspect_grok_ready(layout: StorageLayout) -> bool:
         secret_path = safe_expand_path(secret_cfg)
     if secret_path is None:
         return False
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    # Metadata-only lstat check: NEVER open/close secret_path in-process (prevents POSIX fcntl lock loss, N1).
     try:
-        fd = os.open(secret_path, flags)
+        st = os.lstat(secret_path)
     except OSError:
         return False
-    try:
-        st = os.fstat(fd)
-        return stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
+    return (
+        not stat.S_ISLNK(st.st_mode)
+        and stat.S_ISREG(st.st_mode)
+        and 0 < st.st_size <= 4096
+        and os.access(secret_path, os.R_OK)
+    )
 
 
 def inspect_notify_peers_file_override(layout: StorageLayout) -> tuple[Path | None, bool]:
@@ -172,17 +172,15 @@ def _read_db_context(
     reconcilable = {r: 0 for r in VALID_ROUTES}
     fresh_codex_addrs: list[str] = []
     schema_corrupt = False
+    try:
+        validate_db_schema_and_types(conn)
+    except DbSchemaDataError:
+        return modes, guard_holds, reconcilable, [], True
     if _table_exists(conn, "routes"):
-        for row in conn.execute("SELECT route, mode, updated_at FROM routes"):
+        for row in conn.execute("SELECT route, mode FROM routes"):
             rname, rmode = str(row[0]), str(row[1])
-            try:
-                parse_sqlite_float(row[2])
-            except DbSchemaDataError:
-                schema_corrupt = True
-            if rname not in modes or rmode not in _VALID_MODES:
-                schema_corrupt = True
-                continue
-            modes[rname] = rmode
+            if rname in modes and rmode in _VALID_MODES:
+                modes[rname] = rmode
     if _table_exists(conn, "dispatches"):
         for row in conn.execute(
             "SELECT outcome_reason, COUNT(*) FROM dispatches "
@@ -199,12 +197,6 @@ def _read_db_context(
             rname = str(row[0])
             if rname in reconcilable:
                 reconcilable[rname] = parse_sqlite_int(row[1])
-        for row in conn.execute("SELECT persisted_at, created_at_epoch, expires_at_epoch, attempts FROM dispatches LIMIT 1024"):
-            try:
-                parse_sqlite_float(row[0]); parse_sqlite_float(row[1]); parse_sqlite_float(row[2]); parse_sqlite_int(row[3])
-            except DbSchemaDataError:
-                schema_corrupt = True
-                break
         seen: set[str] = set()
         for row in conn.execute(
             "SELECT DISTINCT recipient FROM dispatches WHERE route IN ('codex_local', 'codex_remote') "
@@ -433,11 +425,8 @@ def summarize_dispatcher_readiness(
     remote_caps = resolve_adapter_capabilities("codex_remote", adapters.get("codex_remote"))
     src_ready = False
     if codex_classifier is not None and layout is not None:
-        get_src_fn = getattr(codex_classifier, "underlying_source", None)
-        if callable(get_src_fn):
-            approved = codex_host.resolve_approved_host_source(layout)
-            clf_src = get_src_fn()
-            src_ready = bool(approved is not None and clf_src is approved and (host_source is None or host_source is approved))
+        bound_src, _cfg, bound_err = codex_host.resolve_bound_dispatcher_source(layout, codex_classifier, host_source)
+        src_ready = bound_src is not None and bound_err is None
     summary = default_readiness_summary(
         effective_policy=codex_policy, authoritative_source_ready=src_ready,
         local_submitter_ready=local_caps.authorized_submitter_ready, remote_submitter_ready=remote_caps.authorized_submitter_ready,

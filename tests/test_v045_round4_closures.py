@@ -313,21 +313,23 @@ def test_d5_d9_n3_n4_n5_unified_notify_partial_expiry_surrogate_malformed_and_mo
         c.execute("UPDATE routes SET updated_at = 'bad' WHERE route = 'codex_local'")
         c.commit()
     assert evaluate_codex_readiness(env)["routes"]["codex_local"]["promotion_blockers"].count("db_schema_corrupt") == 1
-    with sqlite3.connect(str(db_path)) as c:
+    with sqlite3.connect(str(db_path), isolation_level=None) as c:
         c.execute("UPDATE routes SET updated_at = 1.0 WHERE route = 'codex_local'")
         c.execute("INSERT INTO dispatches(message_id,recipient,route,event_type,sender,correlation_id,hop,state,outcome_reason,attempts,persisted_at,created_at_epoch,expires_at_epoch) VALUES ('00000000-0000-4000-8000-000000000e99',?,'codex_local','wake',?,'ce',1,'queued','',0,'bad',1.0,9999999999.0)", (LOCAL, SENDER))
-        c.commit()
+    c.close()
     assert cli_main(["events", "dispatch-metrics", "--db", str(db_path)]) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
-    with sqlite3.connect(str(db_path)) as c:
+    c = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
         c.execute("DELETE FROM dispatches WHERE message_id = '00000000-0000-4000-8000-000000000e99'")
-        c.execute("PRAGMA journal_mode=DELETE").fetchall()
-        c.commit()
+        assert c.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
+    finally:
+        c.close()
     holder = sqlite3.connect(str(db_path), isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")
     try:
         # Hold lock longer than busy_timeout in revert -> db_busy (distinct from db_corrupt_or_invalid).
-        monkeypatch.setattr(codex_sqlite, "open_existing_sqlite_no_pragma", lambda p, busy_timeout_ms=100: sqlite3.connect(f"{p.resolve().as_uri()}?mode=rw", uri=True, timeout=0.05, isolation_level=None))
+        monkeypatch.setattr(codex_context, "open_existing_sqlite_no_pragma", lambda p, busy_timeout_ms=100: sqlite3.connect(f"{p.resolve().as_uri()}?mode=rw", uri=True, timeout=0.05, isolation_level=None))
         assert cli_main(["events", "revert", "agy_gui", "--db", str(db_path)]) == 1
         assert json.loads(capsys.readouterr().out)["error"] == "db_busy"
     finally:

@@ -6,10 +6,8 @@ import hashlib
 import hmac
 import http.client
 import json
-import os
 import socket
 import ssl
-import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -269,22 +267,10 @@ def _parse_positive_timeout(raw: Any, default: float = 10.0) -> float | None:
 
 
 def _read_bounded_secret(path: Path) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = -1
-    try:
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        if not (stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096):
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(4097)
-        return raw if (0 < len(raw) <= 4096) else None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    from fulcrum.codex_sqlite import read_bounded_bytes_safe
+
+    raw, exists, invalid = read_bounded_bytes_safe(path, max_bytes=4096, reject_sqlite_magic=True)
+    return raw if (exists and not invalid and raw is not None and len(raw) > 0) else None
 
 
 class GrokWebhookAdapter:
@@ -366,7 +352,9 @@ class GrokWebhookAdapter:
         elif secret_cfg:
             secret_path = safe_expand_path(secret_cfg)
         else:
-            secret_path = Path.home() / ".config" / "fulcrum" / "grok-webhook.secret"
+            from fulcrum.storage import StorageLayout
+
+            secret_path = StorageLayout.resolve().config_dir / "grok-webhook.secret"
         if secret_path is None:
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
         return cls(host=host, port=port, path=path, use_tls=(endpoint.scheme == "https"), secret=_read_bounded_secret(secret_path), timeout_s=timeout_s, max_batch=max_batch, wire_format="notify_v1", grok_names=grok_names)

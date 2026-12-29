@@ -168,14 +168,20 @@ class EventDispatcher:
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
             promote_codex_route_dispatcher(self, route, now=now)
             return
-        if mode == "active":
-            from fulcrum.codex_context import inspect_notify_canonical_context
-            if not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-        with self._tx():
+        from fulcrum.codex_context import enforce_private_db_mode, inspect_notify_canonical_context
+        from fulcrum.codex_guard import snapshot_wake_dispatch_state
+        if mode == "active" and not inspect_notify_canonical_context(self._layout):
+            raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+        with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active")):
             conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
             if mode == "active":
-                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path); self._check_bound_identity()
+                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path)
             conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
+            if mode == "active":
+                if not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+                if route in WAKE_RECEIPT_ROUTES and snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json").corrupt: raise ValueError("Cannot promote route to active: wake_state_corrupt")
+                self._check_bound_identity()
+            enforce_private_db_mode(self.db_path)
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
             return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
@@ -187,19 +193,15 @@ class EventDispatcher:
     def revert_route(self, route: str, *, now: float | None = None) -> dict[str, int]:
         """Suspend new dispatches on route, reconcile attempting rows, and restore legacy mode."""
         self._ensure_open()
-        if route not in VALID_ROUTES:
-            raise ValueError(f"Unknown route {route!r}")
+        if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
         ts = time.time() if now is None else float(now)
         with self._tx():
             conn = self._ensure_open()
             conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
-            cur = conn.execute(
-                "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
-                "lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 "
-                "WHERE route = ? AND state = 'attempting'",
-                (ts, route),
-            )
+            cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
             reconciled = cur.rowcount
+            from fulcrum.codex_context import enforce_private_db_mode
+            enforce_private_db_mode(self.db_path)
         self.signal_wake()
         return {"reconciled_inflight": reconciled}
 

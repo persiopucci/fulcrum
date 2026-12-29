@@ -7,7 +7,6 @@ import json
 import math
 import os
 import re
-import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,7 @@ from fulcrum.codex_sqlite import (
     DbCorruptOrInvalidError,
     DbReadonlyAuxError,
     DbSchemaDataError,
+    bounded_transaction,
     classify_sqlite_error,
     enforce_private_db_mode,
     open_existing_sqlite_no_pragma,
@@ -25,6 +25,8 @@ from fulcrum.codex_sqlite import (
     parse_sqlite_float,
     parse_sqlite_int,
     publish_new_sqlite_atomic,
+    read_bounded_bytes_safe,
+    validate_db_schema_and_types,
 )
 from fulcrum.core.identity import normalize_runtime, parse_address
 from fulcrum.storage import StorageLayout
@@ -48,11 +50,11 @@ KNOWN_PROMOTION_BLOCKERS: frozenset[str] = frozenset(
 __all__ = [
     "CANONICAL_CODEX_ADDR_RE", "KNOWN_PROMOTION_BLOCKERS", "MAX_JSON_BYTES", "MAX_NOTIFY_BYTES",
     "DbBusyError", "DbCorruptOrInvalidError", "DbReadonlyAuxError", "DbSchemaDataError",
-    "RegistrySnapshot", "classify_sqlite_error", "enforce_private_db_mode",
+    "RegistrySnapshot", "bounded_transaction", "classify_sqlite_error", "enforce_private_db_mode",
     "inspect_notify_canonical_context", "load_registry_snapshot", "open_existing_sqlite_no_pragma",
     "open_readonly_sqlite_no_aux", "parse_bounded_timeout", "parse_sqlite_float", "parse_sqlite_int",
     "publish_new_sqlite_atomic", "read_bounded_bytes", "read_bounded_json", "reject_duplicate_keys",
-    "resolve_raw_override_path", "safe_expand_path", "safe_resolve_path",
+    "resolve_raw_override_path", "safe_expand_path", "safe_resolve_path", "validate_db_schema_and_types",
 ]
 
 
@@ -139,28 +141,8 @@ def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def read_bounded_bytes(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> tuple[bytes | None, bool, bool]:
-    """Return (raw_bytes_or_none, exists, invalid) using non-following non-blocking open."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        return None, False, False
-    except OSError:
-        return None, True, True
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, True, True
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(max_bytes + 1)
-    except OSError:
-        return None, True, True
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > max_bytes:
-        return None, True, True
-    return raw, True, False
+    """Return (raw_bytes_or_none, exists, invalid) using lock-safe non-following non-blocking reads."""
+    return read_bounded_bytes_safe(path, max_bytes=max_bytes, reject_sqlite_magic=True)
 
 
 def read_bounded_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> tuple[object | None, bool, bool, bytes | None]:
@@ -200,8 +182,8 @@ def inspect_notify_canonical_context(layout: StorageLayout) -> bool:
     cfg_raw, exists, corrupt, _b = read_bounded_json(layout.config_dir / "notify.json", max_bytes=MAX_NOTIFY_BYTES)
     if not exists:
         return True
-    # Present but oversized, duplicate-key, malformed, or non-object notify.json fails closed.
-    if corrupt or not isinstance(cfg_raw, Mapping):
+    # Present but oversized, duplicate-key, malformed, reserved-key, or non-object notify.json fails closed.
+    if corrupt or not isinstance(cfg_raw, Mapping) or "_invalid_notify_config" in cfg_raw:
         return False
     for name, expected in (("peers_file", expected_peers), ("db", expected_db), ("dispatch_db", expected_db), ("state_dir", state)):
         value = cfg_raw.get(name)

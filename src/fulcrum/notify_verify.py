@@ -54,7 +54,9 @@ def validate_notify_state(bus_root: Path, state: Path) -> None:
 
 
 def _read_bounded_regular(path: Path, max_bytes: int, *, root: Path | None = None) -> bytes:
-    """Walk from the trusted root, rejecting all symlinks and special files."""
+    """Walk from the trusted root, rejecting symlinks/special files and avoiding parent fcntl lock loss."""
+    from fulcrum.codex_sqlite import inode_open_in_current_process, read_bounded_bytes_safe
+
     root = path.parent if root is None else root
     components = path.relative_to(root).parts
     if not components or ".." in components:
@@ -66,9 +68,22 @@ def _read_bounded_regular(path: Path, max_bytes: int, *, root: Path | None = Non
         for name in components[:-1]:
             fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
+        st = os.stat(components[-1], dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{path.name} exceeds max bytes")
+        if st.st_nlink > 1 or inode_open_in_current_process(st.st_dev, st.st_ino):
+            raw, exists, invalid = read_bounded_bytes_safe(path, max_bytes=max_bytes, reject_sqlite_magic=True)
+            if not exists:
+                raise FileNotFoundError(str(path))
+            if invalid or raw is None:
+                raise ValueError(f"{path.name} rejected by lock-safe reader")
+            return raw
         file_fd = os.open(components[-1], flags, dir_fd=fd)
         stack.callback(os.close, file_fd)
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+        fst = os.fstat(file_fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
             raise ValueError(f"{path.name} is not a regular file")
         with os.fdopen(file_fd, "rb", closefd=False) as stream:
             data = stream.read(max_bytes + 1)

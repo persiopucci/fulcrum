@@ -102,7 +102,7 @@ def load_config(path: Path | None) -> dict[str, Any]:
     decoded, exists, corrupt, _raw = read_bounded_json(path, max_bytes=MAX_NOTIFY_BYTES)
     if not exists:
         return cfg
-    if corrupt or not isinstance(decoded, dict):
+    if corrupt or not isinstance(decoded, dict) or "_invalid_notify_config" in decoded:
         log(f"config invalid ({path.name}): rejected by bounded loader")
         cfg["_invalid_notify_config"] = True
         return cfg

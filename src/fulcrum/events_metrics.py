@@ -7,7 +7,7 @@ import sqlite3
 import time
 from typing import Any
 
-from fulcrum.codex_sqlite import parse_sqlite_float, parse_sqlite_int
+from fulcrum.codex_sqlite import DbSchemaDataError, parse_sqlite_float, parse_sqlite_int, validate_db_schema_and_types
 from fulcrum.events_adapters import VALID_ROUTES
 
 KNOWN_STATES: frozenset[str] = frozenset(
@@ -102,6 +102,12 @@ def query_metrics_snapshot(
             conn.execute("COMMIT")
 
 
+def _finite_ms(val: float) -> float:
+    if not math.isfinite(val):
+        raise DbSchemaDataError("non_finite_metric")
+    return val
+
+
 def _query_metrics_snapshot_in_tx(
     conn: sqlite3.Connection,
     route_modes: dict[str, str],
@@ -109,6 +115,7 @@ def _query_metrics_snapshot_in_tx(
     ts: float,
     after_s: float,
 ) -> dict[str, Any]:
+    validate_db_schema_and_types(conn)
     by_state: dict[str, int] = {}
     for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM dispatches GROUP BY state"):
         raw_state = str(r["state"])
@@ -144,22 +151,22 @@ def _query_metrics_snapshot_in_tx(
         (ts, ts, after_s),
     ).fetchone()
     unconfirmed_accepted_count = parse_sqlite_int(unconfirmed_row["cnt"] or 0) if unconfirmed_row is not None else 0
-    max_queue_age_s = round(max(0.0, ts - oldest), 3) if oldest is not None else 0.0
+    max_queue_age_s = round(_finite_ms(max(0.0, ts - oldest)), 3) if oldest is not None else 0.0
     p_to_a, batch_vals, net_vals, start_vals, ack_vals = [], [], [], [], []
     for r in conn.execute(
         "SELECT persisted_at, attempt_started_at, batch_ms, network_ms, native_started_at, acked_at "
         "FROM dispatches WHERE attempt_started_at IS NOT NULL OR native_started_at IS NOT NULL OR acked_at IS NOT NULL"
     ):
         if r["attempt_started_at"] is not None:
-            p_to_a.append(max(0.0, (parse_sqlite_float(r["attempt_started_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0))
+            p_to_a.append(_finite_ms(max(0.0, (parse_sqlite_float(r["attempt_started_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0)))
         if r["batch_ms"] is not None:
-            batch_vals.append(parse_sqlite_float(r["batch_ms"]))
+            batch_vals.append(_finite_ms(parse_sqlite_float(r["batch_ms"])))
         if r["network_ms"] is not None:
-            net_vals.append(parse_sqlite_float(r["network_ms"]))
+            net_vals.append(_finite_ms(parse_sqlite_float(r["network_ms"])))
         if r["native_started_at"] is not None:
-            start_vals.append(max(0.0, (parse_sqlite_float(r["native_started_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0))
+            start_vals.append(_finite_ms(max(0.0, (parse_sqlite_float(r["native_started_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0)))
         if r["acked_at"] is not None:
-            ack_vals.append(max(0.0, (parse_sqlite_float(r["acked_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0))
+            ack_vals.append(_finite_ms(max(0.0, (parse_sqlite_float(r["acked_at"]) - parse_sqlite_float(r["persisted_at"])) * 1000.0)))
     for lst in (p_to_a, batch_vals, net_vals, start_vals, ack_vals):
         lst.sort()
     return {

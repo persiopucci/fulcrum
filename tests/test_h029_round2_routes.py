@@ -147,21 +147,14 @@ def test_v043_acceptance_survives_recovery_and_promotion(bus, monkeypatch, stage
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
     src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         layout=bus.layout, host_source=src, codex_policy="strict") as disp:
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter}, layout=bus.layout, host_source=src, codex_policy="strict") as disp:
         disp.set_route_mode("codex_local", "observe")
-        if stage in ("cutover", "known"):
-            assert recover_signed_inbox(bus, disp, now=now + delay)
+        if stage in ("cutover", "known"): assert recover_signed_inbox(bus, disp, now=now + delay)
         state_file.write_text(json.dumps(history))
-        if stage == "active":
-            disp.set_route_mode("codex_local", "active")
-        if stage != "cutover":
-            recover_signed_inbox(bus, disp, now=now + delay)
-            assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
-        if stage != "active":
-            assert run_cli_events("set-mode", bus.layout, route="codex_local", mode="active") == 0
-        assert disp.run_once(now=now + delay + 1) == 0 and calls == []
-        assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
+        if stage == "active": disp.set_route_mode("codex_local", "active")
+        if stage != "cutover": recover_signed_inbox(bus, disp, now=now + delay); assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
+        if stage != "active": assert run_cli_events("set-mode", bus.layout, route="codex_local", mode="active") == 0
+        assert disp.run_once(now=now + delay + 1) == 0 and calls == [] and disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
 
 
 @pytest.mark.parametrize("artifact", ["recipient", "runtime", "ack", "corrupt", "uncertain"])
@@ -170,32 +163,22 @@ def test_unsafe_cutover_evidence_is_held(bus, monkeypatch, artifact):
     calls = []
     adapter = CodexDesktopAdapter(submitter=lambda item: calls.append(item) or AdapterResult("accepted", "ok"))
     src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         layout=bus.layout, host_source=src, codex_policy="strict") as disp:
-        disp.set_route_mode("codex_local", "observe")
-        assert recover_signed_inbox(bus, disp) == 1
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter}, layout=bus.layout, host_source=src, codex_policy="strict") as disp:
+        disp.set_route_mode("codex_local", "observe"); assert recover_signed_inbox(bus, disp) == 1
         box = Path(*TARGET.split(":"))
         if artifact in ("runtime", "recipient"):
             directory = bus.layout.inbox_dir / (box.parent if artifact == "runtime" else box)
-            moved = directory.rename(directory.with_name("moved"))
-            directory.symlink_to(moved, target_is_directory=True)
+            moved = directory.rename(directory.with_name("moved")); directory.symlink_to(moved, target_is_directory=True)
         elif artifact == "ack":
-            ack = bus.root / "acks" / box / f"{mid}.json"
-            ack.parent.mkdir(parents=True, exist_ok=True)
-            ack.write_text("{}")
+            ack = bus.root / "acks" / box / f"{mid}.json"; ack.parent.mkdir(parents=True, exist_ok=True); ack.write_text("{}")
             assert bus.acknowledgment(TARGET, TARGET, mid) is None
         else:
-            state = notify.default_paths()["state"] / "state.json"
-            state.parent.mkdir(parents=True)
-            history = notify.new_state()
-            history["failures"][mid] = dict(to=TARGET, attempts=1, status="uncertain", at=time.time())
+            state = notify.default_paths()["state"] / "state.json"; state.parent.mkdir(parents=True)
+            history = notify.new_state(); history["failures"][mid] = dict(to=TARGET, attempts=1, status="uncertain", at=time.time())
             state.write_text("{bad" if artifact == "corrupt" else json.dumps(history))
-        disp.set_route_mode("codex_local", "active")
-        assert disp.run_once() == 0 and not calls
-        row = disp.get_record(mid, TARGET)
-        assert row["outcome_reason"] == "legacy_owned"
-        if artifact == "ack":
-            assert row["last_error"] == "ack_artifact_unverified"
+        disp.set_route_mode("codex_local", "active"); assert disp.run_once() == 0 and not calls
+        row = disp.get_record(mid, TARGET); assert row["outcome_reason"] == "legacy_owned"
+        if artifact == "ack": assert row["last_error"] == "ack_artifact_unverified"
 
 
 @pytest.mark.parametrize("kind", ["unknown", "durable", "ambiguous"])
@@ -241,19 +224,14 @@ def test_promotion_uses_envelope_age_even_after_late_recovery(bus, monkeypatch):
     late = time.time() + 600
     from fulcrum import codex_host
     from tests._codex_test_helpers import make_host_record
-
     configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[TARGET])
-    host_id = codex_host.resolve_local_host_id(bus.layout)
-    late_src = lambda addr, _t: make_host_record(addr, "local", host_id, late)  # noqa: E731
+    late_src = lambda addr, _t: make_host_record(addr, "local", codex_host.resolve_local_host_id(bus.layout), late)  # noqa: E731
     monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _layout: late_src)
     late_clf = codex_host.build_codex_classifier(bus.layout, source=late_src, now_fn=lambda: late)
     adapter = CodexDesktopAdapter(submitter=lambda _: AdapterResult("accepted", "ok"))
-    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter},
-                         layout=bus.layout, host_source=late_src, codex_classifier=late_clf, codex_policy="strict") as disp:
-        disp.set_route_mode("codex_local", "observe")
-        assert recover_signed_inbox(bus, disp, now=late) == 1
-        disp.set_route_mode("codex_local", "active", now=late + 1)
-        assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
+    with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": adapter}, layout=bus.layout, host_source=late_src, codex_classifier=late_clf, codex_policy="strict") as disp:
+        disp.set_route_mode("codex_local", "observe"); assert recover_signed_inbox(bus, disp, now=late) == 1
+        disp.set_route_mode("codex_local", "active", now=late + 1); assert disp.get_record(mid, TARGET)["outcome_reason"] == "legacy_owned"
 
 
 def test_grok_can_recover_and_promote_with_corrupt_local_ledger(bus):

@@ -16,9 +16,8 @@ from fulcrum.codex_host import CODEX_HOST_SCHEMA, CodexHostUnavailableError, bui
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter, DispatchTarget
 from fulcrum.storage import StorageLayout
-from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.wake import WakeQueue
-
+from tests._codex_test_helpers import seed_route_mode_sql
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
 DURABLE = "codex:00000000-0000-4000-8000-000000000022"
 UNKNOWN = "codex:00000000-0000-4000-8000-000000000033"
