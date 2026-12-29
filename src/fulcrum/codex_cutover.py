@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, classify_codex_target, snapshot_wake_dispatch_state
+from fulcrum.codex_guard import CODEX_GUARD_REASONS, FROZEN_CODEX_REASONS, WakeStateSnapshot, classify_codex_target, snapshot_wake_dispatch_state
 from fulcrum.codex_ownership import ensure_ownership_schema
 from fulcrum.codex_sqlite import parse_sqlite_float, parse_sqlite_int, validate_db_schema_and_types
 from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
@@ -258,6 +258,25 @@ def apply_route_promotion_plan_tx(
     return legacy_marked, queued_fresh
 
 
+def verify_non_codex_post_chmod(
+    layout: Any, db_path: Path, route: str,
+    expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None,
+    wake_before: WakeStateSnapshot | None,
+) -> None:
+    """Re-verify notify context, wake-dispatch digest, and DB identity/0600 mode after chmod (D2a, D5, N5)."""
+    from fulcrum.codex_context import inspect_notify_canonical_context, verify_private_db_mode_and_identity
+    if not inspect_notify_canonical_context(layout):
+        raise ValueError("non_canonical_bus_db")
+    if route in WAKE_RECEIPT_ROUTES and wake_before is not None:
+        wake_after = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
+        if wake_after.corrupt:
+            raise WakeStateCorruptError("wake_state_corrupt")
+        if wake_after.digest != wake_before.digest:
+            raise ValueError("wake_state_changed")
+    if not verify_private_db_mode_and_identity(db_path, expected_db_id, expected_bus_id):
+        raise ValueError("non_canonical_bus_db")
+
+
 def promote_route_to_active_tx(
     conn: sqlite3.Connection,
     route: str,
@@ -269,9 +288,10 @@ def promote_route_to_active_tx(
     verified_codex_kinds: dict[str, str] | None = None,
     active_codex_peers: frozenset[str] | None = None,
     revoked_addresses: frozenset[str] | None = None,
+    wake_snap: WakeStateSnapshot | None = None,
 ) -> int:
     """Promote route to active inside an existing BEGIN IMMEDIATE transaction."""
-    snap = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
+    snap = wake_snap if wake_snap is not None else snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
     if route in WAKE_RECEIPT_ROUTES and snap.corrupt:
         raise WakeStateCorruptError("Cannot promote route to active while wake-dispatch.json is corrupt")
     if route in ("codex_local", "codex_remote") and verified_codex_kinds is None and codex_classifier is None:

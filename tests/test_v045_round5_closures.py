@@ -147,7 +147,7 @@ def test_d2b_and_d9_dynamic_resolver_fake_classifier_and_summary(env: StorageLay
     local_ok = CodexDesktopAdapter(submitter=lambda _: AdapterResult("accepted", "ok"))
     clf_dyn = build_codex_classifier(env, source=None)
     with EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": local_ok}, layout=env, host_source=src_a, codex_classifier=clf_dyn, codex_policy="strict") as disp:
-        with pytest.raises(ValueError, match="host_source_conflict|no_positive_local_proof"):
+        with pytest.raises(ValueError, match="host_source_conflict"):
             disp.set_route_mode("codex_local", "active")
 
     # Fake object supplying underlying_source() + forged probe_for_promotion() MUST be rejected.
@@ -297,7 +297,7 @@ def test_d7_child_dir_fd_pinning_rejects_swap_with_zero_aux(env: StorageLayout, 
             "import sys\nfrom pathlib import Path\nfrom fulcrum import codex_sqlite\n"
             "db = Path(sys.argv[1])\n"
             f"swap = {swap_stmt!r}\n"
-            "old = 'if not _identity_ok(dir_st, st1):\\n        sys.exit(13)'\n"
+            "old = 'if not _identity_ok_paths(dir_st.st_dev, dir_st.st_ino, st1.st_dev, st1.st_ino): sys.exit(13)'\n"
             "assert old in codex_sqlite._STAGE_HELPER\n"
             "codex_sqlite._STAGE_HELPER = codex_sqlite._STAGE_HELPER.replace(old, old + '\\n    ' + swap, 1)\n"
             "try:\n codex_sqlite.open_readonly_sqlite_no_aux(db); sys.exit(99)\n"

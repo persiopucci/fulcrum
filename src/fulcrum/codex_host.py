@@ -7,7 +7,6 @@ import math
 import os
 import re
 import socket
-import stat
 import threading
 import time
 from collections import deque
@@ -68,26 +67,11 @@ class CodexHostRecord:
 def _read_policy_file_status(layout: StorageLayout | None) -> tuple[CodexPolicy | None, str | None]:
     if layout is None:
         return None, None
-    cfg_path = layout.config_dir / "codex-policy.json"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(cfg_path, flags)
-    except FileNotFoundError:
+    from fulcrum.codex_sqlite import read_bounded_bytes_safe
+    raw, exists, invalid = read_bounded_bytes_safe(layout.config_dir / "codex-policy.json", max_bytes=_MAX_POLICY_BYTES, reject_sqlite_magic=True)
+    if not exists:
         return None, None
-    except OSError:
-        return None, "codex_policy_invalid"
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, "codex_policy_invalid"
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(_MAX_POLICY_BYTES + 1)
-    except OSError:
-        return None, "codex_policy_invalid"
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > _MAX_POLICY_BYTES:
+    if invalid or raw is None:
         return None, "codex_policy_invalid"
     try:
         parsed = _strict_loads(raw.decode("utf-8"))
@@ -96,9 +80,7 @@ def _read_policy_file_status(layout: StorageLayout | None) -> tuple[CodexPolicy 
     if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"codex_policy"}:
         return None, "codex_policy_invalid"
     val = parsed.get("codex_policy")
-    if isinstance(val, str) and val in VALID_CODEX_POLICIES:
-        return val, None  # type: ignore[return-value]
-    return None, "codex_policy_invalid"
+    return (val, None) if (isinstance(val, str) and val in VALID_CODEX_POLICIES) else (None, "codex_policy_invalid")  # type: ignore[return-value]
 
 
 def inspect_codex_policy_status(layout: StorageLayout | None = None) -> tuple[CodexPolicy, str | None]:
@@ -534,6 +516,21 @@ def resolve_bound_dispatcher_source(
     return approved, clf.config(), None
 
 
+def normalize_max_age_s(raw: object, *, cap_s: float | None = None) -> float | None:
+    """Return a finite positive max_age_s (optionally capped by cap_s), else None (D3)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return min(val, cap_s) if cap_s is not None else val
+
+
+def normalize_timeout_s(raw: object) -> float | None:
+    """Return a finite positive timeout_s, else None."""
+    return normalize_max_age_s(raw)
+
+
 def probe_codex_target_detailed(
     layout: StorageLayout, address: str, *, source: CodexHostSource | None = None,
     timeout_s: float = 1.0, max_age_s: float = 60.0, max_bytes: int = 8192,
@@ -547,9 +544,14 @@ def probe_codex_target_detailed(
     active_source = source if source is not None else resolve_approved_host_source(layout)
     if active_source is None:
         return ProbeVerdict("unknown", "no_source", None, None, None)
+    norm_age = normalize_max_age_s(max_age_s)
+    if norm_age is None:
+        return ProbeVerdict("unknown", "stale_observation", None, None, 0.0)
+    norm_to = normalize_timeout_s(timeout_s)
+    if norm_to is None:
+        return ProbeVerdict("ambiguous", "timeout_or_pool", None, None, 0.0)
     bounded_max_bytes = max(128, min(65536, int(max_bytes)))
-    bounded_max_age = max(0.0, float(max_age_s))
-    active_runner = runner if runner is not None else _BoundedSourceRunner(timeout_s)
+    active_runner = runner if runner is not None else _BoundedSourceRunner(norm_to)
     t0_ns = time.perf_counter_ns()
     completed, payload, exc = active_runner.call(active_source, address)
     elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
@@ -566,7 +568,7 @@ def probe_codex_target_detailed(
     if not math.isfinite(now):
         return ProbeVerdict("ambiguous", "source_error", None, None, elapsed_ms)
     trusted_host_id = expected_local_host_id.strip() if isinstance(expected_local_host_id, str) else resolve_local_host_id(layout)
-    kind, failure, valid_obs, valid_proof = _classify_payload(payload, address=address, max_bytes=bounded_max_bytes, max_age_s=bounded_max_age, approved_origins=frozenset(approved_origins), expected_local_host_id=trusted_host_id, now=now)
+    kind, failure, valid_obs, valid_proof = _classify_payload(payload, address=address, max_bytes=bounded_max_bytes, max_age_s=norm_age, approved_origins=frozenset(approved_origins), expected_local_host_id=trusted_host_id, now=now)
     return ProbeVerdict(kind, failure, valid_obs, valid_proof, elapsed_ms)
 
 

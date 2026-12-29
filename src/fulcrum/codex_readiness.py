@@ -86,7 +86,7 @@ def _stat_socket(raw_path: str | None) -> bool:
 
 def _inspect_grok_ready(layout: StorageLayout) -> bool:
     cfg_raw, exists, corrupt, _b = read_bounded_json(layout.config_dir / "notify.json", max_bytes=MAX_NOTIFY_BYTES)
-    if corrupt or not exists or not isinstance(cfg_raw, Mapping):
+    if corrupt or not exists or not isinstance(cfg_raw, Mapping) or "_invalid_notify_config" in cfg_raw:
         return False
     raw_url = cfg_raw.get("webhook_url")
     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -124,7 +124,7 @@ def _inspect_grok_ready(layout: StorageLayout) -> bool:
 def inspect_notify_peers_file_override(layout: StorageLayout) -> tuple[Path | None, bool]:
     """Read optional notify.json peers_file safely without loading secrets or throwing."""
     cfg_raw, exists, corrupt, _b = read_bounded_json(layout.config_dir / "notify.json", max_bytes=MAX_NOTIFY_BYTES)
-    if not exists or corrupt or not isinstance(cfg_raw, Mapping):
+    if not exists or corrupt or not isinstance(cfg_raw, Mapping) or "_invalid_notify_config" in cfg_raw:
         return None, False
     raw_peers = cfg_raw.get("peers_file")
     if raw_peers is None or (isinstance(raw_peers, str) and not raw_peers.strip()):
@@ -165,7 +165,7 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def _read_db_context(
-    conn: sqlite3.Connection, ts: float, *, fresh_window_s: float = 300.0,
+    conn: sqlite3.Connection, ts: float, *, fresh_window_s: float = 300.0, require_core_tables: bool = False,
 ) -> tuple[dict[str, str], dict[str, int], dict[str, int], list[str], bool]:
     modes = {r: "legacy" for r in VALID_ROUTES}
     guard_holds = {r: 0 for r in _GUARD_REASONS}
@@ -173,7 +173,7 @@ def _read_db_context(
     fresh_codex_addrs: list[str] = []
     schema_corrupt = False
     try:
-        validate_db_schema_and_types(conn)
+        validate_db_schema_and_types(conn, require_core_tables=require_core_tables)
     except DbSchemaDataError:
         return modes, guard_holds, reconcilable, [], True
     if _table_exists(conn, "routes"):
@@ -332,9 +332,14 @@ def evaluate_codex_readiness(
             db_busy, db_corrupt = (code == "db_busy"), (code != "db_busy")
     else:
         try:
+            try:
+                _tst = os.lstat(target_db)
+                has_existing_file = stat.S_ISREG(_tst.st_mode) and _tst.st_size > 0
+            except OSError:
+                has_existing_file = False
             with closing(open_readonly_sqlite_no_aux(target_db)) as ro_conn:
                 ro_conn.execute("BEGIN")
-                modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(ro_conn, base_ts)
+                modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(ro_conn, base_ts, require_core_tables=has_existing_file)
         except DbBusyError:
             db_busy = True
         except DbSchemaDataError:

@@ -413,10 +413,11 @@ def cli_events(
 ) -> int:
     """Handle `fulcrum events` read-only queries and explicit per-route mode changes."""
     from fulcrum.codex_context import (
-        DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
-        bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
+        DbBusyError, DbCorruptOrInvalidError, DbIdentityMismatchError, DbReadonlyAuxError,
+        DbSchemaDataError, bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
         inspect_notify_canonical_context, open_existing_sqlite_no_pragma,
         open_readonly_sqlite_no_aux, publish_new_sqlite_atomic, validate_db_schema_and_types,
+        verify_private_db_mode_and_identity,
     )
     import stat as _stat
 
@@ -431,7 +432,7 @@ def cli_events(
     bus_root = layout.state_dir / "bus-v1"
     target_db = Path(db_path) if db_path else (bus_root / "dispatch.sqlite3")
     if cmd in ("set-mode", "revert"):
-        from fulcrum.codex_cutover import WakeStateCorruptError, promote_route_to_active_tx, validate_canonical_bus_db
+        from fulcrum.codex_cutover import WakeStateCorruptError, promote_route_to_active_tx, validate_canonical_bus_db, verify_non_codex_post_chmod
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
         from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
         try: target_db = validate_canonical_bus_db(bus_root, target_db)
@@ -486,24 +487,30 @@ def cli_events(
                             late_blocker = ["non_canonical_bus_db"]; raise ValueError("non_canonical_bus_db")
                         if is_activate and (gb := _active_guard_blockers()):
                             late_blocker = gb; raise ValueError(gb[0])
+                        wake_before = snapshot_wake_dispatch_state(target_db.parent / "wake-dispatch.json") if (is_activate and route in WAKE_RECEIPT_ROUTES) else None
+                        if wake_before is not None and wake_before.corrupt:
+                            raise WakeStateCorruptError("wake_state_corrupt")
                         ts = time.time(); ensure_schema_in_tx(conn)
                         if "ownership_version" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}:
                             conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
                         for rname in VALID_ROUTES: conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, ts))
                         if cmd == "set-mode":
                             assert mode is not None
-                            reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db) if mode == "active" else 0
+                            reconciled_legacy = promote_route_to_active_tx(conn, route, ts, db_path=target_db, wake_snap=wake_before) if mode == "active" else 0
                             conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
                             out = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
                         else:
                             conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                             cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
                             out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}
-                        if _stat_id(target_db) != db_id or _stat_id(bus_root, is_dir=True) != bus_id:
+                        enforce_private_db_mode(target_db, expected_db_id=db_id, expected_bus_id=bus_id)
+                        if is_activate:
+                            try: verify_non_codex_post_chmod(layout, target_db, route, db_id, bus_id, wake_before)
+                            except WakeStateCorruptError: raise
+                            except ValueError as exc: late_blocker = [str(exc)]; raise
+                        elif not verify_private_db_mode_and_identity(target_db, db_id, bus_id):
                             late_blocker = ["non_canonical_bus_db"]; raise ValueError("non_canonical_bus_db")
-                        if is_activate and (gb := _active_guard_blockers()):
-                            late_blocker = gb; raise ValueError(gb[0])
-                        enforce_private_db_mode(target_db)
+                except DbIdentityMismatchError: return _emit_err("promotion_blocked", blockers=["non_canonical_bus_db"])
                 except WakeStateCorruptError: return _emit_err("promotion_blocked", blockers=["wake_state_corrupt"])
                 except DbSchemaDataError: return _emit_err("db_schema_corrupt")
                 except DbReadonlyAuxError: return _emit_err("db_readonly_aux_unavailable")
@@ -551,7 +558,7 @@ def cli_events(
     except DbReadonlyAuxError: return _emit_err("db_readonly_aux_unavailable")
     try:
         conn.execute("BEGIN")
-        validate_db_schema_and_types(conn)
+        validate_db_schema_and_types(conn, require_core_tables=True)
         modes = dict(default_modes)
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
             rn, rm = str(r["route"]), str(r["mode"])

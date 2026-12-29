@@ -15,6 +15,7 @@ from typing import Any
 from fulcrum.codex_sqlite import (
     DbBusyError,
     DbCorruptOrInvalidError,
+    DbIdentityMismatchError,
     DbReadonlyAuxError,
     DbSchemaDataError,
     bounded_transaction,
@@ -27,6 +28,7 @@ from fulcrum.codex_sqlite import (
     publish_new_sqlite_atomic,
     read_bounded_bytes_safe,
     validate_db_schema_and_types,
+    verify_private_db_mode_and_identity,
 )
 from fulcrum.core.identity import normalize_runtime, parse_address
 from fulcrum.storage import StorageLayout
@@ -49,12 +51,13 @@ KNOWN_PROMOTION_BLOCKERS: frozenset[str] = frozenset(
 
 __all__ = [
     "CANONICAL_CODEX_ADDR_RE", "KNOWN_PROMOTION_BLOCKERS", "MAX_JSON_BYTES", "MAX_NOTIFY_BYTES",
-    "DbBusyError", "DbCorruptOrInvalidError", "DbReadonlyAuxError", "DbSchemaDataError",
+    "DbBusyError", "DbCorruptOrInvalidError", "DbIdentityMismatchError", "DbReadonlyAuxError", "DbSchemaDataError",
     "RegistrySnapshot", "bounded_transaction", "classify_sqlite_error", "enforce_private_db_mode",
     "inspect_notify_canonical_context", "load_registry_snapshot", "open_existing_sqlite_no_pragma",
     "open_readonly_sqlite_no_aux", "parse_bounded_timeout", "parse_sqlite_float", "parse_sqlite_int",
     "publish_new_sqlite_atomic", "read_bounded_bytes", "read_bounded_json", "reject_duplicate_keys",
     "resolve_raw_override_path", "safe_expand_path", "safe_resolve_path", "validate_db_schema_and_types",
+    "verify_private_db_mode_and_identity",
 ]
 
 

@@ -168,20 +168,20 @@ class EventDispatcher:
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
             promote_codex_route_dispatcher(self, route, now=now)
             return
-        from fulcrum.codex_context import enforce_private_db_mode, inspect_notify_canonical_context
+        from fulcrum.codex_context import DbIdentityMismatchError, enforce_private_db_mode, inspect_notify_canonical_context, verify_private_db_mode_and_identity
+        from fulcrum.codex_cutover import verify_non_codex_post_chmod
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
-        if mode == "active" and not inspect_notify_canonical_context(self._layout):
-            raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+        if mode == "active" and not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active")):
             conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
+            wake_before = snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json") if (mode == "active" and route in WAKE_RECEIPT_ROUTES) else None
             if mode == "active":
-                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path)
+                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
             conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
-            if mode == "active":
-                if not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-                if route in WAKE_RECEIPT_ROUTES and snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json").corrupt: raise ValueError("Cannot promote route to active: wake_state_corrupt")
-                self._check_bound_identity()
-            enforce_private_db_mode(self.db_path)
+            try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+            except DbIdentityMismatchError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
+            if mode == "active": verify_non_codex_post_chmod(self._layout, self.db_path, route, self._db_identity, self._bus_root_identity, wake_before)
+            elif not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
             return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
@@ -200,8 +200,9 @@ class EventDispatcher:
             conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
             cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
             reconciled = cur.rowcount
-            from fulcrum.codex_context import enforce_private_db_mode
-            enforce_private_db_mode(self.db_path)
+            from fulcrum.codex_context import enforce_private_db_mode, verify_private_db_mode_and_identity
+            enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+            if not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
         self.signal_wake()
         return {"reconciled_inflight": reconciled}
 

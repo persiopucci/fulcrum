@@ -16,11 +16,11 @@ from typing import Any
 
 from fulcrum import codex_host
 from fulcrum.codex_context import (
-    DbBusyError, DbCorruptOrInvalidError, DbReadonlyAuxError, DbSchemaDataError,
-    bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
+    DbBusyError, DbCorruptOrInvalidError, DbIdentityMismatchError, DbReadonlyAuxError,
+    DbSchemaDataError, bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
     inspect_notify_canonical_context, load_registry_snapshot, open_existing_sqlite_no_pragma,
     open_readonly_sqlite_no_aux, parse_sqlite_float, parse_sqlite_int,
-    publish_new_sqlite_atomic, read_bounded_bytes,
+    publish_new_sqlite_atomic, read_bounded_bytes, verify_private_db_mode_and_identity,
 )
 from fulcrum.codex_cutover import (
     PreparedPromotionPlan, apply_route_promotion_plan_tx,
@@ -287,15 +287,17 @@ def _commit_existing_db_tx(
             raise _PromotionAbortedError(["route_mode_changed"])
 
         while True:
+            try:
+                enforce_private_db_mode(canonical_db, expected_db_id=expected_db_identity, expected_bus_id=expected_bus_identity)
+            except DbIdentityMismatchError as exc:
+                raise _PromotionAbortedError(["non_canonical_bus_db"]) from exc
+            except DbReadonlyAuxError as exc:
+                raise _PromotionAbortedError(["db_readonly_aux_unavailable"]) from exc
             reg_final, _wake_final = _check_phase2_env(layout, route, bus_root, ctx)
             if disp is not None and (getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not conn):
                 raise _PromotionAbortedError(["non_canonical_bus_db"])
-            if not _verify_identities(canonical_db, expected_db_identity, expected_bus_identity):
+            if not verify_private_db_mode_and_identity(canonical_db, expected_db_identity, expected_bus_identity):
                 raise _PromotionAbortedError(["non_canonical_bus_db"])
-            try:
-                enforce_private_db_mode(canonical_db)
-            except DbReadonlyAuxError as exc:
-                raise _PromotionAbortedError(["db_readonly_aux_unavailable"]) from exc
             final_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
             _check_proofs_fresh(route, verdicts, reg_final, final_ts, max_age_s=ctx.effective_max_age_s)
             late_aged = [(rid,) for rid, min_ts, exp_ts, _m, _r in queued_fresh if exp_ts <= final_ts or (final_ts - min_ts) > plan.fresh_window_s]
@@ -335,9 +337,13 @@ def _promote_two_phase(
     wake_before = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json")
     if wake_before.corrupt:
         blockers.append("wake_state_corrupt")
-    effective_max_age_s = min(_MAX_AGE_S, float(clf_cfg.max_age_s)) if clf_cfg is not None else _MAX_AGE_S
-    if effective_max_age_s <= 0.0:
+    norm_age = codex_host.normalize_max_age_s(clf_cfg.max_age_s, cap_s=_MAX_AGE_S) if clf_cfg is not None else _MAX_AGE_S
+    norm_to = codex_host.normalize_timeout_s(clf_cfg.timeout_s) if clf_cfg is not None else per_probe_timeout_s
+    if norm_age is None:
+        blockers.append("no_positive_local_proof")
+    if norm_to is None:
         blockers.append("host_source_probe_failed")
+    effective_max_age_s = norm_age if norm_age is not None else _MAX_AGE_S
     if blockers:
         return False, blockers, 0
 

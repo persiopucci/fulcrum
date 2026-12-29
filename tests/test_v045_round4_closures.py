@@ -95,20 +95,20 @@ def test_d1_vanished_db_mode_rw_and_link_collision_barrier(env: StorageLayout, m
     monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
     configure_strict_codex_readiness(env, monkeypatch, local_addrs=[LOCAL])
     mid = "00000000-0000-4000-8000-000000000e01"
-    orig_pub = codex_promotion.publish_new_sqlite_atomic
-
-    def _pub_with_race(bus_root: Path, target: Path, init_fn: Any, *, pre_link_check: Any = None) -> bool:
-        def _wrapped() -> None:
-            with EventDispatcher(target, layout=env) as d2:
+    orig_link = os.link
+    hit_collision = {"done": False}
+    def _race_link(src_p: Any, dst_p: Any, *a: Any, **kw: Any) -> None:
+        if Path(dst_p) == db_path and not hit_collision["done"]:
+            hit_collision["done"] = True
+            with EventDispatcher(db_path, layout=env) as d2:
                 d2.persist_intent(DispatchTarget(mid, LOCAL, "codex_local", "wake", SENDER, "ce1", 1, time.time(), time.time() + 3600), signal=False)
                 d2.set_route_mode("codex_local", "observe")
-            (bus_root / "wake-dispatch.json").write_text("{corrupt", encoding="utf-8")
-            if pre_link_check is not None:
-                pre_link_check()
-        return orig_pub(bus_root, target, init_fn, pre_link_check=_wrapped)
+            (bus.root / "wake-dispatch.json").write_text("{corrupt", encoding="utf-8")
+        return orig_link(src_p, dst_p, *a, **kw)
 
-    monkeypatch.setattr(codex_promotion, "publish_new_sqlite_atomic", _pub_with_race)
+    monkeypatch.setattr(os, "link", _race_link)
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
+    assert hit_collision["done"] is True
     assert "wake_state_corrupt" in json.loads(capsys.readouterr().out)["promotion_blockers"]
     assert db_path.exists() and pulses == []
     with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro:

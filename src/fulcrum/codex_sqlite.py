@@ -24,18 +24,23 @@ _REQUIRED_ROUTES_COLS: frozenset[str] = frozenset({"route", "mode", "updated_at"
 _REQUIRED_DISPATCHES_COLS: frozenset[str] = frozenset(
     {
         "id", "message_id", "recipient", "route", "event_type", "sender", "correlation_id",
-        "hop", "state", "outcome_reason", "attempts", "persisted_at", "created_at_epoch",
+        "hop", "source_type", "expect_reply", "is_receipt", "is_terminal_reply",
+        "state", "outcome_reason", "attempts", "persisted_at", "created_at_epoch",
         "expires_at_epoch", "lease_owner",
     }
 )
 _OPTIONAL_NUMERIC_DISPATCH_COLS: tuple[str, ...] = (
     "queued_at", "attempt_started_at", "accepted_at", "native_started_at",
-    "acked_at", "batch_ms", "network_ms", "next_retry_at",
+    "acked_at", "replied_at", "batch_ms", "network_ms", "next_retry_at",
 )
 
 
 class DbReadonlyAuxError(Exception):
     """Raised when a read-only SQLite open cannot safely proceed without auxiliary files."""
+
+
+class DbIdentityMismatchError(DbReadonlyAuxError):
+    """Raised when DB or bus directory inode changes during an operation."""
 
 
 class DbCorruptOrInvalidError(Exception):
@@ -93,30 +98,26 @@ def parse_sqlite_int(val: object) -> int:
     return val
 
 
-def inode_open_in_current_process(st_dev: int, st_ino: int) -> bool:
-    """Return True if (st_dev, st_ino) is open on any fd in this process (or /proc/self/fd unavailable)."""
+def stat_path_identity(path: Path, *, is_dir: bool = False) -> tuple[int, int] | None:
+    """Return (st_dev, st_ino) for a non-symlink regular file or directory, else None."""
     try:
-        entries = os.listdir("/proc/self/fd")
+        st = os.lstat(path)
     except OSError:
-        return True
-    for entry in entries:
-        try:
-            fst = os.stat(f"/proc/self/fd/{entry}")
-        except OSError:
-            continue
-        if (fst.st_dev, fst.st_ino) == (st_dev, st_ino):
-            return True
-    return False
+        return None
+    if stat.S_ISLNK(st.st_mode) or (is_dir and not stat.S_ISDIR(st.st_mode)) or (not is_dir and not stat.S_ISREG(st.st_mode)):
+        return None
+    return (st.st_dev, st.st_ino)
 
 
-# Child reader so opening/closing an aliased or hardlinked SQLite inode NEVER cancels parent fcntl locks (N1).
+# Unconditional child reader: parent NEVER opens/closes configurable regular files (N1 + TOCTOU + dir_fd custody).
 _READ_BYTES_HELPER = r"""
 import os, stat, sys
-p = sys.argv[1]
-max_b, exp_dev, exp_ino = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+target = sys.argv[1]
+max_b, exp_dev, exp_ino, dfd = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = -1
 try:
-    fd = os.open(p, flags)
+    fd = os.open(target, flags, dir_fd=dfd) if dfd >= 0 else os.open(target, flags)
 except FileNotFoundError:
     sys.exit(10)
 except OSError:
@@ -136,74 +137,48 @@ except OSError:
 finally:
     if fd >= 0:
         os.close(fd)
+    if dfd >= 0:
+        os.close(dfd)
 """
 
 
-def _read_bytes_child(path: Path, max_bytes: int, st_dev: int, st_ino: int) -> tuple[bytes | None, bool, bool]:
+def read_bounded_bytes_safe(
+    path: Path, *, max_bytes: int, reject_sqlite_magic: bool = True,
+    dir_fd: int | None = None, leaf_name: str | None = None,
+) -> tuple[bytes | None, bool, bool]:
+    """Return (raw_or_none, exists, invalid) reading strictly inside a child subprocess (zero parent fcntl lock loss)."""
+    if dir_fd is not None and leaf_name is not None:
+        try: st = os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError: return None, False, False
+        except OSError: return None, True, True
+        target, dfd = leaf_name, dir_fd
+    else:
+        try: st = os.lstat(path)
+        except FileNotFoundError: return None, False, False
+        except OSError: return None, True, True
+        target, dfd = str(path), -1
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None, True, True
+    pass_fds: tuple[int, ...] = (dfd,) if dfd >= 0 else ()
     try:
-        proc = subprocess.run([sys.executable, "-BS", "-c", _READ_BYTES_HELPER, str(path), str(max_bytes), str(st_dev), str(st_ino)], check=False, timeout=3.0, capture_output=True)
+        proc = subprocess.run(
+            [sys.executable, "-BS", "-c", _READ_BYTES_HELPER, target, str(max_bytes), str(st.st_dev), str(st.st_ino), str(dfd)],
+            pass_fds=pass_fds, check=False, timeout=3.0, capture_output=True,
+        )
     except (subprocess.TimeoutExpired, OSError):
         return None, True, True
     if proc.returncode == 10:
         return None, False, False
     if proc.returncode != 0 or len(proc.stdout) > max_bytes:
         return None, True, True
-    return proc.stdout, True, False
-
-
-def stat_path_identity(path: Path, *, is_dir: bool = False) -> tuple[int, int] | None:
-    """Return (st_dev, st_ino) for a non-symlink regular file or directory, else None."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or (is_dir and not stat.S_ISDIR(st.st_mode)) or (not is_dir and not stat.S_ISREG(st.st_mode)):
-        return None
-    return (st.st_dev, st.st_ino)
-
-
-def read_bounded_bytes_safe(path: Path, *, max_bytes: int, reject_sqlite_magic: bool = True) -> tuple[bytes | None, bool, bool]:
-    """Return (raw_or_none, exists, invalid) without cancelling parent POSIX fcntl locks on aliases/hardlinks."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None, False, False
-    except OSError:
-        return None, True, True
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-        return None, True, True
-    if st.st_nlink > 1 or inode_open_in_current_process(st.st_dev, st.st_ino):
-        raw, exists, invalid = _read_bytes_child(path, max_bytes, st.st_dev, st.st_ino)
-        if not exists or invalid or raw is None:
-            return raw, exists, invalid
-    else:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = -1
-        try:
-            fd = os.open(path, flags)
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
-                return None, True, True
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                raw = fh.read(max_bytes + 1)
-        except FileNotFoundError:
-            return None, False, False
-        except OSError:
-            return None, True, True
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if len(raw) > max_bytes:
-            return None, True, True
+    raw = proc.stdout
     return (None, True, True) if (reject_sqlite_magic and raw.startswith(_SQLITE_MAGIC)) else (raw, True, False)
 
 
-# Executed in a child process pinned via dir_fd so db.parent swaps NEVER touch replacement dirs (N1, D7).
+# 100% descriptor-only os.pread staging: libsqlite3 NEVER opens any path outside stage_dir (N1, D7).
 _STAGE_HELPER = r"""
 import fcntl, os, sqlite3, stat, struct, sys, time
 from pathlib import Path
-from urllib.parse import quote
 
 db = Path(sys.argv[1])
 dst = Path(sys.argv[2])
@@ -213,132 +188,129 @@ flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 def _classify_exit(exc: sqlite3.DatabaseError) -> int:
     if isinstance(exc, sqlite3.OperationalError):
         msg = str(exc).lower()
-        if "locked" in msg or "busy" in msg:
-            return 13
-        if any(t in msg for t in ("not a database", "malformed", "corrupt", "file is encrypted", "disk image")):
-            return 12
+        if "locked" in msg or "busy" in msg: return 13
+        if any(t in msg for t in ("not a database", "malformed", "corrupt", "file is encrypted", "disk image")): return 12
         return 11
     return 12
 
 def _exists_at(dir_fd: int, name: str) -> bool:
-    try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        return True
-    except FileNotFoundError:
-        return False
+    try: os.stat(name, dir_fd=dir_fd, follow_symlinks=False); return True
+    except FileNotFoundError: return False
 
-def _identity_ok(dir_st: os.stat_result, file_st: os.stat_result) -> bool:
+def _identity_ok_paths(d_dev: int, d_ino: int, f_dev: int, f_ino: int) -> bool:
     try:
-        cur_p = os.lstat(db.parent)
-        cur_f = os.lstat(db)
+        cp, cf = os.lstat(db.parent), os.lstat(db)
     except OSError:
         return False
-    return (cur_p.st_dev, cur_p.st_ino) == (dir_st.st_dev, dir_st.st_ino) and (cur_f.st_dev, cur_f.st_ino) == (file_st.st_dev, file_st.st_ino)
+    return (cp.st_dev, cp.st_ino) == (d_dev, d_ino) and (cf.st_dev, cf.st_ino) == (f_dev, f_ino)
 
-dir_fd = -1
-fd = -1
+def _acquire_rdlock(target_fd: int, start: int, length: int, deadline: float) -> None:
+    lockdata = struct.pack("hhllhh", fcntl.F_RDLCK, os.SEEK_SET, start, length, 0, 0)
+    while True:
+        try: fcntl.fcntl(target_fd, fcntl.F_SETLK, lockdata); return
+        except BlockingIOError:
+            if time.monotonic() >= deadline: sys.exit(13)
+            time.sleep(0.01)
+
+def _copy_fd(src_fd: int, src_size: int, out_path: Path) -> None:
+    out_fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        off = 0
+        while off < src_size:
+            chunk = os.pread(src_fd, min(1048576, src_size - off), off)
+            if not chunk: break
+            os.write(out_fd, chunk)
+            off += len(chunk)
+    finally:
+        os.close(out_fd)
+    if off != src_size:
+        sys.exit(13)
+
+def _sig(s: os.stat_result) -> tuple[int, int, int]:
+    return (s.st_ino, s.st_mtime_ns, s.st_size)
+
+dir_fd = fd = wal_fd = shm_fd = jrn_fd = -1
 try:
     dir_fd = os.open(db.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     dir_st = os.fstat(dir_fd)
-    cur_p0 = os.lstat(db.parent)
-    if (cur_p0.st_dev, cur_p0.st_ino) != (dir_st.st_dev, dir_st.st_ino):
-        sys.exit(13)
+    cp0 = os.lstat(db.parent)
+    if (cp0.st_dev, cp0.st_ino) != (dir_st.st_dev, dir_st.st_ino): sys.exit(13)
     fd = os.open(db.name, flags, dir_fd=dir_fd)
 except FileNotFoundError:
-    if dir_fd >= 0:
-        os.close(dir_fd)
+    if dir_fd >= 0: os.close(dir_fd)
     sys.exit(10)
 except OSError:
-    if dir_fd >= 0:
-        os.close(dir_fd)
+    if dir_fd >= 0: os.close(dir_fd)
     sys.exit(11)
+
 try:
     st1 = os.fstat(fd)
-    if not stat.S_ISREG(st1.st_mode):
-        sys.exit(11)
-    if not _identity_ok(dir_st, st1):
-        sys.exit(13)
-    if st1.st_size == 0:
-        sys.exit(10)
-    if st1.st_size < 100:
-        sys.exit(12)
-    if st1.st_size > max_bytes:
-        sys.exit(11)
-    lockdata = struct.pack("hhllhh", fcntl.F_RDLCK, os.SEEK_SET, 0x40000002, 510, 0, 0)
+    if not stat.S_ISREG(st1.st_mode): sys.exit(11)
+    if not _identity_ok_paths(dir_st.st_dev, dir_st.st_ino, st1.st_dev, st1.st_ino): sys.exit(13)
+    if st1.st_size == 0: sys.exit(10)
+    if st1.st_size < 100: sys.exit(12)
+    if st1.st_size > max_bytes: sys.exit(11)
     deadline = time.monotonic() + 4.5
-    while True:
-        try:
-            fcntl.fcntl(fd, fcntl.F_SETLK, lockdata)
-            break
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                sys.exit(13)
-            time.sleep(0.01)
+    _acquire_rdlock(fd, 0x40000002, 510, deadline)
     hdr = os.pread(fd, 100, 0)
-    if len(hdr) < 100 or hdr[:16] != b"SQLite format 3\x00":
-        sys.exit(12)
+    if len(hdr) < 100 or hdr[:16] != b"SQLite format 3\x00": sys.exit(12)
     is_wal = (hdr[18] == 2 or hdr[19] == 2)
     wal_ex = _exists_at(dir_fd, f"{db.name}-wal")
     shm_ex = _exists_at(dir_fd, f"{db.name}-shm")
     jrn_ex = _exists_at(dir_fd, f"{db.name}-journal")
-    if (is_wal and not (wal_ex and shm_ex)) or (not is_wal and not jrn_ex):
-        if is_wal:
-            writable = bool((dir_st.st_mode & 0o222) != 0 and os.access(f"/proc/self/fd/{dir_fd}", os.W_OK | os.X_OK))
-            if not writable or wal_ex:
+    writable = bool((dir_st.st_mode & 0o222) != 0 and os.access(f"/proc/self/fd/{dir_fd}", os.W_OK | os.X_OK))
+    if is_wal:
+        if wal_ex:
+            wal_fd = os.open(f"{db.name}-wal", flags, dir_fd=dir_fd)
+            st_wal = os.fstat(wal_fd)
+            if not stat.S_ISREG(st_wal.st_mode): sys.exit(11)
+            if shm_ex:
+                shm_fd = os.open(f"{db.name}-shm", flags, dir_fd=dir_fd)
+                if not stat.S_ISREG(os.fstat(shm_fd).st_mode): sys.exit(11)
+                _acquire_rdlock(shm_fd, 120, 3, deadline)
+            elif not writable:
                 sys.exit(11)
-        out_fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            off = 0
-            while off < st1.st_size:
-                chunk = os.pread(fd, min(1048576, st1.st_size - off), off)
-                if not chunk:
-                    break
-                os.write(out_fd, chunk)
-                off += len(chunk)
-        finally:
-            os.close(out_fd)
-        st2 = os.fstat(fd)
-        changed_aux = _exists_at(dir_fd, f"{db.name}-wal") if is_wal else _exists_at(dir_fd, f"{db.name}-journal")
-        if (st1.st_ino, st1.st_mtime_ns, st1.st_size) != (st2.st_ino, st2.st_mtime_ns, st2.st_size) or off != st1.st_size or changed_aux or not _identity_ok(dir_st, st1):
-            sys.exit(13)
-        try:
-            snap = sqlite3.connect(str(dst), timeout=5.0)
-            try:
-                if is_wal:
-                    snap.execute("PRAGMA journal_mode=DELETE").fetchall()
-                snap.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
-            finally:
-                snap.close()
-        except sqlite3.DatabaseError as exc:
-            sys.exit(_classify_exit(exc))
+            if st1.st_size + st_wal.st_size > max_bytes: sys.exit(11)
+            _copy_fd(fd, st1.st_size, dst)
+            _copy_fd(wal_fd, st_wal.st_size, Path(f"{dst}-wal"))
+            if _sig(os.fstat(fd)) != _sig(st1) or _sig(os.fstat(wal_fd)) != _sig(st_wal): sys.exit(13)
+            if shm_fd < 0 and _exists_at(dir_fd, f"{db.name}-shm"): sys.exit(13)
+        else:
+            if not writable: sys.exit(11)
+            _copy_fd(fd, st1.st_size, dst)
+            if _sig(os.fstat(fd)) != _sig(st1) or _exists_at(dir_fd, f"{db.name}-wal"): sys.exit(13)
+    elif jrn_ex:
+        if not writable: sys.exit(11)
+        jrn_fd = os.open(f"{db.name}-journal", flags, dir_fd=dir_fd)
+        st_jrn = os.fstat(jrn_fd)
+        if not stat.S_ISREG(st_jrn.st_mode): sys.exit(11)
+        if st1.st_size + st_jrn.st_size > max_bytes: sys.exit(11)
+        _copy_fd(fd, st1.st_size, dst)
+        _copy_fd(jrn_fd, st_jrn.st_size, Path(f"{dst}-journal"))
+        if _sig(os.fstat(fd)) != _sig(st1) or _sig(os.fstat(jrn_fd)) != _sig(st_jrn): sys.exit(13)
     else:
-        if not _identity_ok(dir_st, st1):
-            sys.exit(13)
-        try:
-            # Pin libsqlite3 to dir_fd so concurrent directory renames never touch replacement directories (D7).
-            pinned_uri = f"file:/proc/self/fd/{dir_fd}/{quote(db.name)}?mode=ro"
-            src = sqlite3.connect(pinned_uri, uri=True, timeout=4.5)
-            try:
-                snap = sqlite3.connect(str(dst), timeout=5.0)
-                try:
-                    os.chmod(dst, 0o600)
-                    src.backup(snap)
-                    snap.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
-                finally:
-                    snap.close()
-            finally:
-                src.close()
-        except sqlite3.DatabaseError as exc:
-            sys.exit(_classify_exit(exc))
-        if not _identity_ok(dir_st, st1):
-            sys.exit(13)
+        _copy_fd(fd, st1.st_size, dst)
+        if _sig(os.fstat(fd)) != _sig(st1) or _exists_at(dir_fd, f"{db.name}-journal") or _exists_at(dir_fd, f"{db.name}-wal"): sys.exit(13)
+    if not _identity_ok_paths(dir_st.st_dev, dir_st.st_ino, st1.st_dev, st1.st_ino): sys.exit(13)
 except OSError:
     sys.exit(11)
 finally:
-    if fd >= 0:
-        os.close(fd)
-    if dir_fd >= 0:
-        os.close(dir_fd)
+    for cur_fd in (shm_fd, wal_fd, jrn_fd, fd, dir_fd):
+        if cur_fd >= 0: os.close(cur_fd)
+
+try:
+    snap = sqlite3.connect(str(dst), timeout=5.0)
+    try:
+        if is_wal: snap.execute("PRAGMA journal_mode=DELETE").fetchall()
+        snap.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    finally:
+        snap.close()
+    if os.lstat(dst).st_size > max_bytes: sys.exit(11)
+except sqlite3.DatabaseError as exc:
+    sys.exit(_classify_exit(exc))
+except OSError:
+    sys.exit(11)
+if not _identity_ok_paths(dir_st.st_dev, dir_st.st_ino, st1.st_dev, st1.st_ino): sys.exit(13)
 """
 
 
@@ -346,9 +318,7 @@ class _StagedReadonlyConnection:
     """sqlite3.Connection proxy that cleans up its private staging directory on close()."""
 
     def __init__(self, conn: sqlite3.Connection, stage_dir: Path) -> None:
-        self._conn = conn
-        self._stage_dir = stage_dir
-        self._closed = False
+        self._conn, self._stage_dir, self._closed = conn, stage_dir, False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._conn, name)
@@ -381,7 +351,10 @@ def _cleanup_stage_dir(stage_dir: Path) -> None:
 
 def _make_private_stage_dir() -> Path:
     base = "/tmp" if (os.path.isdir("/tmp") and not os.path.islink("/tmp")) else None
-    stage_path = Path(tempfile.mkdtemp(prefix="fulcrum-ro-", dir=base))
+    try:
+        stage_path = Path(tempfile.mkdtemp(prefix="fulcrum-ro-", dir=base))
+    except OSError as exc:
+        raise DbReadonlyAuxError("stage_dir_unavailable") from exc
     try:
         os.chmod(stage_path, 0o700)
         st = os.lstat(stage_path)
@@ -401,7 +374,7 @@ def _make_memory_ro() -> sqlite3.Connection:
 
 
 def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_SNAP_BYTES) -> Any:
-    """Open SQLite read-only via a dir_fd-pinned child snapshot (zero parent lock loss, zero aux files)."""
+    """Open SQLite read-only via a descriptor-only child snapshot (zero parent lock loss, zero aux files)."""
     try:
         st = os.lstat(db_path)
     except FileNotFoundError:
@@ -423,8 +396,7 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise DbBusyError("db_busy") from exc
         if proc.returncode == 10:
-            _cleanup_stage_dir(stage_dir)
-            return _make_memory_ro()
+            _cleanup_stage_dir(stage_dir); return _make_memory_ro()
         if proc.returncode == 12:
             raise DbCorruptOrInvalidError("db_corrupt_or_invalid")
         if proc.returncode == 13:
@@ -441,26 +413,31 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
         raise
 
 
-def validate_db_schema_and_types(conn: sqlite3.Connection) -> None:
-    """Run full-table SQL-side column and value-type validation without sampling caps (N4)."""
-    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_tables: bool = False) -> None:
+    """Run full-table SQL-side column, table, and value-type validation without sampling caps (N4)."""
+    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+    if (require_core_tables or bool(tables)) and not ({"routes", "dispatches"} <= tables):
+        raise DbSchemaDataError("missing_core_table")
     if "routes" in tables:
         rcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(routes)").fetchall()}
         if not (_REQUIRED_ROUTES_COLS <= rcols):
             raise DbSchemaDataError("missing_routes_col")
-        bad_r = conn.execute(
+        if conn.execute(
             f"SELECT 1 FROM routes WHERE typeof(route) != 'text' OR typeof(mode) != 'text' "
             f"OR typeof(updated_at) NOT IN ('integer','real') OR ABS(updated_at) > 1e300 "
             f"OR route NOT IN {_VALID_ROUTE_SQL} OR mode NOT IN {_VALID_MODE_SQL} LIMIT 1"
-        ).fetchone()
-        if bad_r is not None:
+        ).fetchone() is not None:
             raise DbSchemaDataError("invalid_routes_row")
     if "dispatches" in tables:
         dcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
         if not (_REQUIRED_DISPATCHES_COLS <= dcols):
             raise DbSchemaDataError("missing_dispatches_col")
         checks = [
-            "typeof(id) != 'integer'", "typeof(attempts) != 'integer'", "typeof(hop) != 'integer'",
+            "typeof(id) != 'integer'", "typeof(attempts) != 'integer'", "attempts < 0",
+            "typeof(hop) != 'integer'", "hop < 0", "typeof(source_type) != 'text'",
+            "typeof(expect_reply) != 'integer'", "expect_reply NOT IN (0, 1)",
+            "typeof(is_receipt) != 'integer'", "is_receipt NOT IN (0, 1)",
+            "typeof(is_terminal_reply) != 'integer'", "is_terminal_reply NOT IN (0, 1)",
             "typeof(message_id) != 'text'", "typeof(recipient) != 'text'", "typeof(route) != 'text'",
             "typeof(state) != 'text'", "typeof(outcome_reason) != 'text'", "typeof(lease_owner) != 'text'",
             "typeof(persisted_at) NOT IN ('integer','real')", "ABS(persisted_at) > 1e100",
@@ -470,10 +447,12 @@ def validate_db_schema_and_types(conn: sqlite3.Connection) -> None:
         for opt_col in _OPTIONAL_NUMERIC_DISPATCH_COLS:
             if opt_col in dcols:
                 checks.append(f"({opt_col} IS NOT NULL AND (typeof({opt_col}) NOT IN ('integer','real') OR ABS({opt_col}) > 1e100))")
+        for opt_txt in ("external_id", "last_error"):
+            if opt_txt in dcols:
+                checks.append(f"({opt_txt} IS NOT NULL AND typeof({opt_txt}) != 'text')")
         if "ownership_version" in dcols:
             checks.append("typeof(ownership_version) != 'integer'")
-        bad_d = conn.execute(f"SELECT 1 FROM dispatches WHERE {' OR '.join(checks)} LIMIT 1").fetchone()
-        if bad_d is not None:
+        if conn.execute(f"SELECT 1 FROM dispatches WHERE {' OR '.join(checks)} LIMIT 1").fetchone() is not None:
             raise DbSchemaDataError("invalid_dispatches_row")
 
 
@@ -490,13 +469,7 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
     if 0 < st.st_size < 100:
         raise DbCorruptOrInvalidError("invalid_sqlite_header")
     try:
-        conn = sqlite3.connect(
-            f"{db_path.resolve().as_uri()}?mode=rw",
-            uri=True,
-            timeout=max(0.05, busy_timeout_ms / 1000.0),
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=max(0.05, busy_timeout_ms / 1000.0), isolation_level=None, check_same_thread=False)
     except sqlite3.DatabaseError as exc:
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover
@@ -513,15 +486,43 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         raise  # pragma: no cover
 
 
-def enforce_private_db_mode(db_path: Path) -> None:
-    """Strictly enforce owner-only 0600 mode on db_path and any existing regular WAL/SHM files (N5)."""
+def verify_private_db_mode_and_identity(db_path: Path, expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None) -> bool:
+    """Pure lstat check verifying directory/DB identities and strict 0600 mode on db and existing auxiliaries."""
+    if expected_bus_id is not None and stat_path_identity(db_path.parent, is_dir=True) != expected_bus_id:
+        return False
+    if expected_db_id is not None and stat_path_identity(db_path) != expected_db_id:
+        return False
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            if suffix == "": return False
+            continue
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o777) != 0o600:
+            return False
+    return True
+
+
+def enforce_private_db_mode(
+    db_path: Path, *, expected_db_id: tuple[int, int] | None = None, expected_bus_id: tuple[int, int] | None = None,
+) -> None:
+    """Strictly enforce 0600 mode on db_path and existing WAL/SHM files while checking bound identities (D2a, N5)."""
+    def _chk_id() -> None:
+        if expected_bus_id is not None and stat_path_identity(db_path.parent, is_dir=True) != expected_bus_id:
+            raise DbIdentityMismatchError("db_identity_mismatch")
+        if expected_db_id is not None and stat_path_identity(db_path) != expected_db_id:
+            raise DbIdentityMismatchError("db_identity_mismatch")
+
+    _chk_id()
     for suffix in ("", "-wal", "-shm"):
         p = Path(f"{db_path}{suffix}")
         try:
             st = os.lstat(p)
         except FileNotFoundError as exc:
-            if suffix == "":
-                raise DbReadonlyAuxError("db_missing") from exc
+            if suffix == "": raise DbReadonlyAuxError("db_missing") from exc
             continue
         except OSError as exc:
             raise DbReadonlyAuxError("db_stat_failed") from exc
@@ -530,11 +531,16 @@ def enforce_private_db_mode(db_path: Path) -> None:
         if (st.st_mode & 0o777) != 0o600:
             try:
                 os.chmod(p, 0o600)
+            except OSError as exc:
+                raise DbReadonlyAuxError("db_chmod_failed") from exc
+            _chk_id()
+            try:
                 st2 = os.lstat(p)
             except OSError as exc:
                 raise DbReadonlyAuxError("db_chmod_failed") from exc
             if stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode) or (st2.st_mode & 0o777) != 0o600:
                 raise DbReadonlyAuxError("db_chmod_failed")
+    _chk_id()
 
 
 @contextmanager
@@ -561,10 +567,8 @@ def bounded_transaction(directory: Path, *, timeout_s: float = 2.5) -> Iterator[
         yield
     finally:
         if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            try: fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError: pass
         os.close(fd)
 
 

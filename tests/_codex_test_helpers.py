@@ -97,3 +97,29 @@ def seed_route_mode_sql(
             "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
             (route, mode, ts),
         )
+
+
+def open_strict_codex_dispatcher(
+    bus: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_addrs: Iterable[str],
+    adapter: Any,
+    now: float | None = None,
+) -> EventDispatcher:
+    """Open an EventDispatcher configured for strict Codex promotion in isolated tests."""
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=local_addrs)
+    clf = None
+    if now is not None:
+        host_id = resolve_local_host_id(bus.layout)
+        src = lambda addr, _t: make_host_record(addr, "local", host_id, now)  # noqa: E731
+        monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _layout: src)
+        clf = codex_host.build_codex_classifier(bus.layout, source=src, now_fn=lambda: now)
+    return EventDispatcher(
+        bus.root / "dispatch.sqlite3",
+        adapters={"codex_local": adapter},
+        layout=bus.layout,
+        host_source=src,
+        codex_classifier=clf,
+        codex_policy="strict",
+    )
