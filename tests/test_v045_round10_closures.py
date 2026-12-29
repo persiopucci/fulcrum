@@ -335,10 +335,10 @@ def test_r10_p3_busy_timeout_zero_verify_inode_close_and_prep_early_return(
     assert not target.exists()
 
 
-def test_r11_post_link_stat_eio_rolls_back_and_open_existing_closes_conn(
-    env: StorageLayout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def test_r11_r12_atomic_proc_fd_publish_and_baseexception_conn_close(
+    env: StorageLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """R11-01/R11-02: post-link stat EIO unlinks target DB (no pulse); prove errors close existing SQLite conn."""
+    """R11-01/R11-02/R12-01/R12-02: /proc/self/fd link is the single commit point; BaseException closes SQLite conns."""
     import errno
     from fulcrum import codex_sqlite
 
@@ -347,45 +347,132 @@ def test_r11_post_link_stat_eio_rolls_back_and_open_existing_closes_conn(
     assert not db_path.exists()
     pulses: list[Path] = []
     monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
+    orig_link = os.link
     orig_stat = os.stat
-    injected = {"count": 0, "linked_seen": False}
 
-    def _stat_eio_after_link(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+    # (a1) Late tmp unlink+spoof right before os.link (nlink drops to 0) fails closed via ENOENT.
+    def _unlink_spoof_before_link(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith("/proc/self/fd/") and dst == db_path.name:
+            tmps = sorted(bus.root.glob(".dispatch-init-*.sqlite3"))
+            assert len(tmps) == 1
+            tmps[0].unlink()
+            tmps[0].write_bytes(b"EVIL")
+        orig_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "link", _unlink_spoof_before_link)
+    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "db_readonly_aux_unavailable"
+    assert not db_path.exists() and pulses == []
+    for stale in bus.root.glob(".dispatch-init-*.sqlite3"):
+        stale.unlink()
+
+    # (a2) Even if tmp inode stays alive via side hardlink while tmp_path is replaced with b"EVIL", /proc/self/fd links real DB.
+    side_keep = tmp_path / "r13-keep.sqlite3"
+    def _swap_keep_before_link(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith("/proc/self/fd/") and dst == db_path.name:
+            tmps = sorted(bus.root.glob(".dispatch-init-*.sqlite3"))
+            assert len(tmps) == 1
+            orig_link(tmps[0], side_keep)
+            tmps[0].unlink()
+            tmps[0].write_bytes(b"EVIL")
+        orig_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "link", _swap_keep_before_link)
+    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 0
+    capsys.readouterr()
+    assert db_path.read_bytes()[:16] == b"SQLite format 3\x00" and len(pulses) == 1
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as ro:
+        assert ro.execute("SELECT mode FROM routes WHERE route = 'agy_gui'").fetchone()[0] == "active"
+
+    # (b1) Pre-commit EIO on os.link fails cleanly with no DB and no pulse.
+    pulses.clear()
+    for stale in bus.root.glob(".dispatch-init-*.sqlite3"):
+        stale.unlink()
+    db_path.unlink()
+    for suf in ("-wal", "-shm"):
+        Path(f"{db_path}{suf}").unlink(missing_ok=True)
+    def _link_eio(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith("/proc/self/fd/") and dst == db_path.name:
+            raise OSError(errno.EIO, "pre-commit link EIO")
+        orig_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "link", _link_eio)
+    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "db_readonly_aux_unavailable"
+    assert not db_path.exists() and pulses == []
+
+    # (b2) Post-commit EIO on os.stat(target_db.name, dir_fd=...) cannot fail or unlink the committed DB (R11-01).
+    monkeypatch.setattr(os, "link", orig_link)
+    def _target_stat_eio(path: Any, *a: Any, **kw: Any) -> os.stat_result:
         if path == db_path.name and kw.get("dir_fd") is not None:
-            st = orig_stat(path, *a, **kw)
-            if st.st_nlink >= 2:
-                injected["linked_seen"] = True
-            injected["count"] += 1
-            raise OSError(errno.EIO, "transient stat EIO after link")
+            raise OSError(errno.EIO, "post-commit stat EIO")
         return orig_stat(path, *a, **kw)
 
-    monkeypatch.setattr(os, "stat", _stat_eio_after_link)
-    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
-    out = json.loads(capsys.readouterr().out)
-    assert out["error"] == "db_readonly_aux_unavailable"
-    assert injected["linked_seen"] is True and injected["count"] >= 2
-    assert not db_path.exists()
-    assert pulses == []
+    monkeypatch.setattr(os, "stat", _target_stat_eio)
+    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 0
+    capsys.readouterr()
+    assert db_path.exists() and len(pulses) == 1
 
-    # R11-02: DbBusyError and DbReadonlyAuxError from prove_sqlite_conn_identity must close conn.
+    # (c) Foreign inode at target_db + extra hardlink to temp + stat EIO preserves foreign inode untouched (R12-01).
     monkeypatch.setattr(os, "stat", orig_stat)
+    db_path.unlink()
+    for suf in ("-wal", "-shm"):
+        Path(f"{db_path}{suf}").unlink(missing_ok=True)
+    foreign_id_holder: dict[str, tuple[int, int]] = {}
+    extra_tmp_link = tmp_path / "r13-extra-tmp.sqlite3"
+    def _plant_foreign_and_link(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith("/proc/self/fd/") and dst == db_path.name:
+            tmps = sorted(bus.root.glob(".dispatch-init-*.sqlite3"))
+            assert len(tmps) == 1
+            orig_link(tmps[0], extra_tmp_link)
+            db_path.write_bytes(b"FOREIGN-DB")
+            fst = os.lstat(db_path)
+            foreign_id_holder["id"] = (fst.st_dev, fst.st_ino)
+        orig_link(src, dst, *a, **kw)
+    monkeypatch.setattr(os, "link", _plant_foreign_and_link)
+    monkeypatch.setattr(os, "stat", _target_stat_eio)
+    assert codex_sqlite.publish_new_sqlite_atomic(
+        bus.root, db_path, lambda c: c.execute("CREATE TABLE t(x)"),
+    ) is False
+    monkeypatch.setattr(os, "stat", orig_stat)
+    monkeypatch.setattr(os, "link", orig_link)
+    after_fst = os.lstat(db_path)
+    assert (after_fst.st_dev, after_fst.st_ino) == foreign_id_holder["id"]
+    assert db_path.read_bytes() == b"FOREIGN-DB"
+
+    # (d) R11-02/R12-02: DbBusyError, DbReadonlyAuxError, and KeyboardInterrupt close conn in both open_existing and verify_inode.
+    db_path.unlink()
     with EventDispatcher(db_path, layout=env):
         pass
+    dst = os.lstat(db_path)
     orig_connect = sqlite3.connect
-    for err_cls, msg in ((codex_io.DbBusyError, "busy"), (codex_io.DbReadonlyAuxError, "readonly")):
-        holder: dict[str, sqlite3.Connection] = {}
-
-        def _capture_connect(*a: Any, _h: dict[str, sqlite3.Connection] = holder, **kw: Any) -> sqlite3.Connection:
-            conn = orig_connect(*a, **kw)
-            _h["conn"] = conn
-            return conn
-
-        def _raise_err(*_a: Any, _cls: type[Exception] = err_cls, _msg: str = msg, **_kw: Any) -> bool:
+    for err_cls, msg in (
+        (codex_io.DbBusyError, "busy"),
+        (codex_io.DbReadonlyAuxError, "readonly"),
+        (KeyboardInterrupt, "interrupted"),
+    ):
+        holder1: dict[str, sqlite3.Connection] = {}
+        def _cap1(*a: Any, _h: dict[str, sqlite3.Connection] = holder1, **kw: Any) -> sqlite3.Connection:
+            c = orig_connect(*a, **kw)
+            _h["conn"] = c
+            return c
+        def _raise_err(*_a: Any, _cls: type[BaseException] = err_cls, _msg: str = msg, **_kw: Any) -> bool:
             raise _cls(_msg)
-
-        monkeypatch.setattr(sqlite3, "connect", _capture_connect)
+        monkeypatch.setattr(sqlite3, "connect", _cap1)
         monkeypatch.setattr(codex_sqlite, "prove_sqlite_conn_identity", _raise_err)
         with pytest.raises(err_cls):
             codex_sqlite.open_existing_sqlite_no_pragma(db_path, busy_timeout_ms=50)
         with pytest.raises(sqlite3.ProgrammingError):
-            holder["conn"].execute("SELECT 1")
+            holder1["conn"].execute("SELECT 1")
+
+        monkeypatch.setattr(sqlite3, "connect", orig_connect)
+        monkeypatch.setattr(codex_io, "prove_sqlite_conn_identity", _raise_err)
+        holder2: dict[str, sqlite3.Connection] = {}
+        def _cap2(_h: dict[str, sqlite3.Connection] = holder2) -> sqlite3.Connection:
+            c = orig_connect(str(db_path), isolation_level=None)
+            _h["conn"] = c
+            return c
+        with pytest.raises(err_cls):
+            codex_io.verify_sqlite_connect_inode((dst.st_dev, dst.st_ino), _cap2, db_path=db_path)
+        with pytest.raises(sqlite3.ProgrammingError):
+            holder2["conn"].execute("SELECT 1")

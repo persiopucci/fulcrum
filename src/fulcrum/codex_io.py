@@ -497,16 +497,16 @@ def capture_sqlite_open_identities(
         pre_bus_id = stat_path_identity(db_path.parent, is_dir=True)
         pre_db_id = stat_path_identity(db_path)
         conn = open_fn(db_path)
-        post_bus_id = stat_path_identity(db_path.parent, is_dir=True)
-        post_db_id = stat_path_identity(db_path)
         try:
+            post_bus_id = stat_path_identity(db_path.parent, is_dir=True)
+            post_db_id = stat_path_identity(db_path)
             if (
                 post_db_id is not None and (pre_db_id is None or pre_db_id == post_db_id)
                 and post_bus_id is not None and (pre_bus_id is None or pre_bus_id == post_bus_id)
                 and prove_sqlite_conn_identity(conn, db_path, post_db_id)
             ):
                 return conn, post_db_id, post_bus_id, True
-        except Exception:
+        except BaseException:
             try: conn.close()
             except sqlite3.Error: pass
             raise
@@ -521,7 +521,7 @@ def verify_sqlite_connect_inode(
         conn = connect_fn()
         try:
             ok = db_path is not None and prove_sqlite_conn_identity(conn, db_path, expected_db_id)
-        except Exception:
+        except BaseException:
             try: conn.close()
             except sqlite3.Error: pass
             raise

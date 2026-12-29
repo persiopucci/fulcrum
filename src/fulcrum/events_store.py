@@ -140,8 +140,9 @@ def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
-        except Exception:
-            conn.close()
+        except BaseException:
+            try: conn.close()
+            except sqlite3.Error: pass
             raise
         return conn
     finally:

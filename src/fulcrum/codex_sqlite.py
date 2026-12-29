@@ -346,11 +346,16 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
         if proc.returncode != 0:
             raise DbReadonlyAuxError("db_readonly_aux_unavailable")
         conn = sqlite3.connect(f"{snap_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON;")
-        conn.execute("PRAGMA temp_store = MEMORY;")
-        return _StagedReadonlyConnection(conn, stage_dir)
-    except Exception:
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
+            return _StagedReadonlyConnection(conn, stage_dir)
+        except BaseException:
+            try: conn.close()
+            except sqlite3.Error: pass
+            raise
+    except BaseException:
         _cleanup_stage_dir(stage_dir)
         raise
 
@@ -487,7 +492,7 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
             pass
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover
-    except Exception:
+    except BaseException:
         try:
             conn.close()
         except sqlite3.Error:
@@ -552,21 +557,12 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
             or lst.st_nlink != 1 or fst.st_nlink != 1 or lst.st_size < 100 or fst.st_size != lst.st_size
             or (lst.st_mode & 0o777) != 0o600 or (fst.st_mode & 0o777) != 0o600 or aux_exists):
             raise DbReadonlyAuxError("db_init_unavailable")
-        try: os.link(tmp_path.name, target_db.name, src_dir_fd=bus_dfd, dst_dir_fd=bus_dfd)
-        except FileExistsError: return False
-        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
         try:
-            pst = os.stat(target_db.name, dir_fd=bus_dfd, follow_symlinks=False)
+            os.link(f"/proc/self/fd/{sync_fd}", target_db.name, dst_dir_fd=bus_dfd, follow_symlinks=True)
+        except FileExistsError:
+            return False
         except OSError as exc:
-            _unlink_if_id(bus_dfd, target_db.name, tmp_id)
-            try:
-                if os.fstat(sync_fd).st_nlink >= 2:
-                    os.unlink(target_db.name, dir_fd=bus_dfd)
-            except OSError:
-                pass
             raise DbReadonlyAuxError("db_init_unavailable") from exc
-        if (pst.st_dev, pst.st_ino) != tmp_id or pst.st_nlink != 2 or (pst.st_mode & 0o777) != 0o600 or pst.st_size < 100:
-            _unlink_if_id(bus_dfd, target_db.name, tmp_id); raise DbReadonlyAuxError("db_init_unavailable")
         return True
     finally:
         if sync_fd >= 0:
