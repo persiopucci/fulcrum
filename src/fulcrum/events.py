@@ -90,14 +90,12 @@ class EventDispatcher:
         self._extra_wake_fd: int | None = extra_wake_fd
         self._db_identity: tuple[int, int] | None = None
         self._bus_root_identity: tuple[int, int] | None = None
+        self._db_identity_valid = False
         self._closed = False
         try:
-            self.conn = open_private_sqlite(db_path)
-            st = os.lstat(db_path)
-            self._db_identity = (st.st_dev, st.st_ino)
-            if db_path.parent.name == "bus-v1":
-                pst = os.lstat(db_path.parent)
-                self._bus_root_identity = (pst.st_dev, pst.st_ino)
+            from fulcrum.codex_cutover import capture_sqlite_open_identities
+            self.conn, self._db_identity, bus_id, self._db_identity_valid = capture_sqlite_open_identities(db_path, open_private_sqlite)
+            self._bus_root_identity = bus_id if db_path.parent.name == "bus-v1" else None
             self.conn.executescript(SCHEMA_SQL)
             ensure_ownership_schema(self.conn, self._lock)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
@@ -154,26 +152,26 @@ class EventDispatcher:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK): raise
 
     def _check_bound_identity(self) -> None:
+        if not self._db_identity_valid: raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         if self._db_identity is None or self.db_path.parent.name != "bus-v1": return
-        try:
-            cur_st, p_st = os.lstat(self.db_path), os.lstat(self.db_path.parent)
-            if (cur_st.st_dev, cur_st.st_ino) != self._db_identity or (self._bus_root_identity is not None and (p_st.st_dev, p_st.st_ino) != self._bus_root_identity):
-                raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-        except OSError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
+        from fulcrum.codex_io import stat_path_identity
+        if stat_path_identity(self.db_path) != self._db_identity or (self._bus_root_identity is not None and stat_path_identity(self.db_path.parent, is_dir=True) != self._bus_root_identity): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
     def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
         with self._lock: self._ensure_open()
         if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES: raise ValueError(f"Invalid mode {mode!r}")
+        if mode == "active" and not self._db_identity_valid: raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         if mode == "active" and route in ("codex_local", "codex_remote"):
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
-            promote_codex_route_dispatcher(self, route, now=now)
-            return
+            promote_codex_route_dispatcher(self, route, now=now); return
         from fulcrum.codex_context import DbIdentityMismatchError, enforce_private_db_mode, inspect_notify_canonical_context, verify_private_db_mode_and_identity
         from fulcrum.codex_cutover import verify_non_codex_post_chmod
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
+        from fulcrum.codex_sqlite import validate_db_schema_and_types
         if mode == "active" and not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active")):
             conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
+            validate_db_schema_and_types(conn, require_core_tables=True)
             wake_before = snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json") if (mode == "active" and route in WAKE_RECEIPT_ROUTES) else None
             if mode == "active":
                 self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)

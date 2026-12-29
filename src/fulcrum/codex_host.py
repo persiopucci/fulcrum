@@ -478,19 +478,19 @@ class CodexClassifierFn(Protocol):
 
 @dataclass(frozen=True)
 class ClassifierConfig:
-    """Immutable probe parameters bound to an official _BoundCodexClassifier."""
-    timeout_s: float
-    max_age_s: float
-    max_bytes: int
+    """Immutable normalized probe parameters bound to an official _BoundCodexClassifier."""
+    timeout_s: float | None
+    max_age_s: float | None
+    max_bytes: int | None
     approved_origins: frozenset[str]
     expected_local_host_id: str | None
 
 
 class _BoundCodexClassifier:
-    """Callable wrapper exposing aggregate telemetry, immutable config, and source binding."""
-    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None], layout: StorageLayout, *, source: CodexHostSource | None = None, timeout_s: float = 1.0, max_age_s: float = 60.0, max_bytes: int = 8192, origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS, expected_local_host_id: str | None = None) -> None:
+    """Callable wrapper exposing aggregate telemetry, immutable normalized config, and source binding."""
+    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None], layout: StorageLayout, *, source: CodexHostSource | None = None, timeout_s: object = 1.0, max_age_s: object = 60.0, max_bytes: object = 8192, origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS, expected_local_host_id: str | None = None) -> None:
         self._fn, self._telemetry, self._source_getter, self._layout, self._fixed_source = fn, telemetry, source_getter, layout, source
-        self._config = ClassifierConfig(float(timeout_s), float(max_age_s), int(max_bytes), origins, expected_local_host_id)
+        self._config = ClassifierConfig(normalize_timeout_s(timeout_s), normalize_max_age_s(max_age_s), normalize_max_bytes(max_bytes), origins, expected_local_host_id)
     def __call__(self, address: str) -> CodexTargetKind: return self._fn(address)
     def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: return self._telemetry.snapshot(now=now)
     def config(self) -> ClassifierConfig: return self._config
@@ -531,9 +531,16 @@ def normalize_timeout_s(raw: object) -> float | None:
     return normalize_max_age_s(raw)
 
 
+def normalize_max_bytes(raw: object) -> int | None:
+    """Return a clamped positive int max_bytes (rejecting bools/non-ints), else None (R6-04)."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return None
+    return max(128, min(65536, raw))
+
+
 def probe_codex_target_detailed(
     layout: StorageLayout, address: str, *, source: CodexHostSource | None = None,
-    timeout_s: float = 1.0, max_age_s: float = 60.0, max_bytes: int = 8192,
+    timeout_s: object = 1.0, max_age_s: object = 60.0, max_bytes: object = 8192,
     approved_origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS,
     expected_local_host_id: str | None = None, now_fn: Callable[[], float] = time.time,
     runner: _BoundedSourceRunner | None = None,
@@ -544,13 +551,15 @@ def probe_codex_target_detailed(
     active_source = source if source is not None else resolve_approved_host_source(layout)
     if active_source is None:
         return ProbeVerdict("unknown", "no_source", None, None, None)
+    norm_bytes = normalize_max_bytes(max_bytes)
+    if norm_bytes is None:
+        return ProbeVerdict("ambiguous", "invalid_payload", None, None, 0.0)
     norm_age = normalize_max_age_s(max_age_s)
     if norm_age is None:
         return ProbeVerdict("unknown", "stale_observation", None, None, 0.0)
     norm_to = normalize_timeout_s(timeout_s)
     if norm_to is None:
         return ProbeVerdict("ambiguous", "timeout_or_pool", None, None, 0.0)
-    bounded_max_bytes = max(128, min(65536, int(max_bytes)))
     active_runner = runner if runner is not None else _BoundedSourceRunner(norm_to)
     t0_ns = time.perf_counter_ns()
     completed, payload, exc = active_runner.call(active_source, address)
@@ -568,18 +577,19 @@ def probe_codex_target_detailed(
     if not math.isfinite(now):
         return ProbeVerdict("ambiguous", "source_error", None, None, elapsed_ms)
     trusted_host_id = expected_local_host_id.strip() if isinstance(expected_local_host_id, str) else resolve_local_host_id(layout)
-    kind, failure, valid_obs, valid_proof = _classify_payload(payload, address=address, max_bytes=bounded_max_bytes, max_age_s=norm_age, approved_origins=frozenset(approved_origins), expected_local_host_id=trusted_host_id, now=now)
+    kind, failure, valid_obs, valid_proof = _classify_payload(payload, address=address, max_bytes=norm_bytes, max_age_s=norm_age, approved_origins=frozenset(approved_origins), expected_local_host_id=trusted_host_id, now=now)
     return ProbeVerdict(kind, failure, valid_obs, valid_proof, elapsed_ms)
 
 
 def build_codex_classifier(
     layout: StorageLayout, *, source: CodexHostSource | None = None,
-    timeout_s: float = 1.0, max_age_s: float = 60.0, max_bytes: int = 8192,
+    timeout_s: object = 1.0, max_age_s: object = 60.0, max_bytes: object = 8192,
     approved_origins: frozenset[str] = APPROVED_DEFAULT_ORIGINS,
     expected_local_host_id: str | None = None, now_fn: Callable[[], float] = time.time,
 ) -> CodexClassifierFn:
     """Build a fail-closed read-only Codex target classifier for the given StorageLayout."""
-    origins, runner, telemetry = frozenset(approved_origins), _BoundedSourceRunner(timeout_s), CodexClassifierTelemetry()
+    norm_to = normalize_timeout_s(timeout_s)
+    origins, runner, telemetry = frozenset(approved_origins), _BoundedSourceRunner(norm_to if norm_to is not None else 0.05), CodexClassifierTelemetry()
     _get_source: Callable[[], CodexHostSource | None] = (lambda: source if source is not None else resolve_approved_host_source(layout))
     def _classify(address: str) -> CodexTargetKind:
         v = probe_codex_target_detailed(layout, address, source=source, timeout_s=timeout_s, max_age_s=max_age_s, max_bytes=max_bytes, approved_origins=origins, expected_local_host_id=expected_local_host_id, now_fn=now_fn, runner=runner)

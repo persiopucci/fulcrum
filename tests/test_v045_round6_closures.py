@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from fulcrum import codex_cutover, codex_promotion, codex_readiness, codex_sqlite, events, events_store, notify_verify
+from fulcrum import codex_cutover, codex_io, codex_promotion, codex_readiness, codex_sqlite, events, events_store, notify_verify
 from fulcrum.bus import Bus
 from fulcrum.cli import main as cli_main
 from fulcrum.codex_host import build_codex_classifier
@@ -115,10 +115,10 @@ def test_d2a_n5_swap_inside_chmod_aborts_all_four_combos(env: StorageLayout, tmp
     src = configure_strict_codex_readiness(env, monkeypatch, local_addrs=[LOCAL]) if route == "codex_local" else None
     os.chmod(db_path, 0o644)
     backup = tmp_path / f"chmod-swap-{route}-{via_cli}"
-    orig_chmod = os.chmod
+    orig_fchmod = codex_io._fchmod_verified_inode
     swapped = {"done": False}
-    def _swap_on_chmod(p: Any, m: int, *a: Any, **kw: Any) -> None:
-        if Path(p) == db_path and m == 0o600 and not swapped["done"]:
+    def _swap_on_fchmod(dfd: int, leaf: str, exp_dev: int, exp_ino: int, mode: int = 0o600) -> None:
+        if leaf == db_path.name and mode == 0o600 and not swapped["done"]:
             swapped["done"] = True
             bus.root.rename(backup)
             bus.root.mkdir(mode=0o700)
@@ -126,10 +126,11 @@ def test_d2a_n5_swap_inside_chmod_aborts_all_four_combos(env: StorageLayout, tmp
                 (bus.root / "peers.json").write_bytes((backup / "peers.json").read_bytes())
             with EventDispatcher(bus.root / "dispatch.sqlite3", layout=env):
                 pass
-        return orig_chmod(p, m, *a, **kw)
+            os.chmod(bus.root / "dispatch.sqlite3", 0o644)
+        return orig_fchmod(dfd, leaf, exp_dev, exp_ino, mode)
     try:
         if via_cli:
-            monkeypatch.setattr(os, "chmod", _swap_on_chmod)
+            monkeypatch.setattr(codex_io, "_fchmod_verified_inode", _swap_on_fchmod)
             assert cli_main(["events", "set-mode", route, "active", "--json"]) == 1
             assert "non_canonical_bus_db" in json.loads(capsys.readouterr().out)["promotion_blockers"]
         else:
@@ -138,16 +139,17 @@ def test_d2a_n5_swap_inside_chmod_aborts_all_four_combos(env: StorageLayout, tmp
             if src is not None:
                 kw_d.update(host_source=src, codex_policy="strict")
             with EventDispatcher(db_path, **kw_d) as disp:
-                orig_chmod(db_path, 0o644)
-                monkeypatch.setattr(os, "chmod", _swap_on_chmod)
+                os.chmod(db_path, 0o644)
+                monkeypatch.setattr(codex_io, "_fchmod_verified_inode", _swap_on_fchmod)
                 with pytest.raises(ValueError, match="non_canonical_bus_db"):
                     disp.set_route_mode(route, "active")
         assert swapped["done"] is True and pulses == []
+        assert (os.lstat(db_path).st_mode & 0o777) == 0o644
         for check_db in (db_path, backup / "dispatch.sqlite3"):
             with sqlite3.connect(f"{check_db.resolve().as_uri()}?mode=ro", uri=True) as ro:
                 assert ro.execute("SELECT mode FROM routes WHERE route = ?", (route,)).fetchone()[0] == "legacy"
     finally:
-        monkeypatch.setattr(os, "chmod", orig_chmod)
+        monkeypatch.setattr(codex_io, "_fchmod_verified_inode", orig_fchmod)
         if backup.exists():
             shutil.rmtree(bus.root, ignore_errors=True)
             backup.rename(bus.root)
@@ -164,30 +166,35 @@ def test_d5_chmod_notify_invalidation_wake_drift_and_reserved_key_false(env: Sto
     pulses: list[Path] = []
     monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
 
-    # _invalid_notify_config=False rejected directly by canonical_bus_root and _inspect_grok_ready.
+    # _invalid_notify_config=False rejected directly by canonical_bus_root and _inspect_grok_ready (with valid secret control).
+    secret_p = env.config_dir / "grok-webhook.secret"
+    secret_p.write_text("test-secret", encoding="utf-8")
     with pytest.raises(ValueError):
         notify_verify.canonical_bus_root(env.inbox_dir, {"_invalid_notify_config": False})
+    notify_p.write_text('{"webhook_url": "https://example.invalid/hook"}', encoding="utf-8")
+    assert codex_readiness._inspect_grok_ready(env) is True
     notify_p.write_text('{"_invalid_notify_config": false, "webhook_url": "https://example.invalid/hook"}', encoding="utf-8")
     assert codex_readiness._inspect_grok_ready(env) is False
     notify_p.unlink()
+    secret_p.unlink()
 
-    # Invalidate notify.json INSIDE os.chmod on agy_gui and codex_local.
+    # Invalidate notify.json INSIDE _fchmod_verified_inode on agy_gui and codex_local.
     configure_strict_codex_readiness(env, monkeypatch, local_addrs=[LOCAL])
-    orig_chmod = os.chmod
+    orig_fchmod = codex_io._fchmod_verified_inode
     for route in ("agy_gui", "codex_local"):
         os.chmod(db_path, 0o644)
         fired = {"done": False}
-        def _corrupt_on_chmod(p: Any, m: int, *a: Any, _f: dict[str, bool] = fired, **kw: Any) -> None:
-            if Path(p) == db_path and m == 0o600 and not _f["done"]:
+        def _corrupt_on_fchmod(dfd: int, leaf: str, exp_dev: int, exp_ino: int, mode: int = 0o600, _f: dict[str, bool] = fired) -> None:
+            if leaf == db_path.name and mode == 0o600 and not _f["done"]:
                 _f["done"] = True
                 notify_p.write_text('{"db":"   "}', encoding="utf-8")
-            return orig_chmod(p, m, *a, **kw)
-        monkeypatch.setattr(os, "chmod", _corrupt_on_chmod)
+            return orig_fchmod(dfd, leaf, exp_dev, exp_ino, mode)
+        monkeypatch.setattr(codex_io, "_fchmod_verified_inode", _corrupt_on_fchmod)
         assert cli_main(["events", "set-mode", route, "active", "--json"]) == 1
         assert fired["done"] is True and "non_canonical_bus_db" in json.loads(capsys.readouterr().out)["promotion_blockers"]
         assert pulses == []
         notify_p.unlink(missing_ok=True)
-        monkeypatch.setattr(os, "chmod", orig_chmod)
+        monkeypatch.setattr(codex_io, "_fchmod_verified_inode", orig_fchmod)
 
     # New valid forwarded receipt appearing AFTER promote_route_to_active_tx aborts AGY with wake_state_changed.
     now = time.time()

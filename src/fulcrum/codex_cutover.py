@@ -258,21 +258,70 @@ def apply_route_promotion_plan_tx(
     return legacy_marked, queued_fresh
 
 
+_OPEN_FD_LOCK = threading.Lock()
+
+
+def capture_sqlite_open_identities(
+    db_path: Path, open_fn: Callable[[Path], sqlite3.Connection],
+) -> tuple[sqlite3.Connection, tuple[int, int] | None, tuple[int, int] | None, bool]:
+    """Open SQLite while binding the exact opened inode via /proc/self/fd diff (R6-01)."""
+    from fulcrum.codex_io import stat_path_identity
+    with _OPEN_FD_LOCK:
+        pre_bus_id = stat_path_identity(db_path.parent, is_dir=True)
+        pre_db_id = stat_path_identity(db_path)
+        try: fds_before = set(os.listdir("/proc/self/fd"))
+        except OSError: fds_before = set()
+        conn = open_fn(db_path)
+        try: fds_after = set(os.listdir("/proc/self/fd"))
+        except OSError: fds_after = set()
+        opened_db_id: tuple[int, int] | None = None
+        for entry in fds_after - fds_before:
+            try:
+                fst = os.stat(f"/proc/self/fd/{entry}")
+                link = os.readlink(f"/proc/self/fd/{entry}")
+            except OSError:
+                continue
+            if not link.endswith(("-wal", "-shm", "-journal")) and (link == str(db_path.resolve()) or (pre_db_id is not None and (fst.st_dev, fst.st_ino) == pre_db_id)):
+                opened_db_id = (fst.st_dev, fst.st_ino)
+                break
+        post_bus_id = stat_path_identity(db_path.parent, is_dir=True)
+        post_db_id = stat_path_identity(db_path)
+    if opened_db_id is None:
+        opened_db_id = pre_db_id or post_db_id
+    valid = (
+        opened_db_id is not None
+        and post_db_id == opened_db_id
+        and (pre_db_id is None or pre_db_id == opened_db_id)
+        and post_bus_id is not None
+        and (pre_bus_id is None or pre_bus_id == post_bus_id)
+    )
+    return conn, opened_db_id, (pre_bus_id or post_bus_id), valid
+
+
 def verify_non_codex_post_chmod(
     layout: Any, db_path: Path, route: str,
     expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None,
     wake_before: WakeStateSnapshot | None,
 ) -> None:
-    """Re-verify notify context, wake-dispatch digest, and DB identity/0600 mode after chmod (D2a, D5, N5)."""
+    """Re-verify wake digest, notify context, lstat fence, and DB identity/0600 mode after chmod (D2a, D5, N5, R6-03)."""
     from fulcrum.codex_context import inspect_notify_canonical_context, verify_private_db_mode_and_identity
+    from fulcrum.codex_io import lstat_file_sig
+    wake_p = db_path.parent / "wake-dispatch.json"
+    notify_p = layout.config_dir / "notify.json"
+    sig_wake_1 = lstat_file_sig(wake_p)
+    sig_notify_1 = lstat_file_sig(notify_p)
     if not inspect_notify_canonical_context(layout):
         raise ValueError("non_canonical_bus_db")
     if route in WAKE_RECEIPT_ROUTES and wake_before is not None:
-        wake_after = snapshot_wake_dispatch_state(db_path.parent / "wake-dispatch.json")
+        wake_after = snapshot_wake_dispatch_state(wake_p)
         if wake_after.corrupt:
             raise WakeStateCorruptError("wake_state_corrupt")
         if wake_after.digest != wake_before.digest:
             raise ValueError("wake_state_changed")
+    if lstat_file_sig(notify_p) != sig_notify_1:
+        raise ValueError("non_canonical_bus_db")
+    if route in WAKE_RECEIPT_ROUTES and lstat_file_sig(wake_p) != sig_wake_1:
+        raise ValueError("wake_state_changed")
     if not verify_private_db_mode_and_identity(db_path, expected_db_id, expected_bus_id):
         raise ValueError("non_canonical_bus_db")
 

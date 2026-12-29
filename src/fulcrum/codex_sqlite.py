@@ -1,8 +1,7 @@
-"""Child-process zero-lock-loss SQLite snapshot and safe DB helpers (v0.4.5, Python 3.10+)."""
+"""Child-process zero-lock-loss SQLite snapshot and schema validation helpers (v0.4.5, Python 3.10+)."""
 
 from __future__ import annotations
 
-import fcntl
 import math
 import os
 import sqlite3
@@ -10,49 +9,53 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-_SQLITE_MAGIC = b"SQLite format 3\x00"
+from fulcrum.codex_io import (
+    DbBusyError,
+    DbCorruptOrInvalidError,
+    DbIdentityMismatchError,
+    DbReadonlyAuxError,
+    DbSchemaDataError,
+    _fchmod_verified_inode,
+    bounded_transaction,
+    enforce_private_db_mode,
+    lstat_file_sig,
+    read_bounded_bytes_safe,
+    stat_path_identity,
+    verify_private_db_mode_and_identity,
+)
+
+__all__ = [
+    "DbBusyError", "DbCorruptOrInvalidError", "DbIdentityMismatchError", "DbReadonlyAuxError",
+    "DbSchemaDataError", "_fchmod_verified_inode", "bounded_transaction", "classify_sqlite_error",
+    "enforce_private_db_mode", "lstat_file_sig", "open_existing_sqlite_no_pragma",
+    "open_readonly_sqlite_no_aux", "parse_sqlite_float", "parse_sqlite_int",
+    "publish_new_sqlite_atomic", "raise_classified_sqlite_error", "read_bounded_bytes_safe",
+    "stat_path_identity", "validate_db_schema_and_types", "verify_private_db_mode_and_identity",
+]
+
 _MAX_RAM_SNAP_BYTES = 67_108_864
 _VALID_ROUTE_SQL = "('codex_local','codex_remote','agy_gui','agy_cli','grok','muse_mewie')"
 _VALID_MODE_SQL = "('legacy','observe','active')"
 _REQUIRED_ROUTES_COLS: frozenset[str] = frozenset({"route", "mode", "updated_at"})
+_REQUIRED_OBSERVE_COLS: frozenset[str] = frozenset({"id", "message_id", "recipient", "route", "decision", "reason", "recorded_at"})
 _REQUIRED_DISPATCHES_COLS: frozenset[str] = frozenset(
     {
         "id", "message_id", "recipient", "route", "event_type", "sender", "correlation_id",
         "hop", "source_type", "expect_reply", "is_receipt", "is_terminal_reply",
-        "state", "outcome_reason", "attempts", "persisted_at", "created_at_epoch",
-        "expires_at_epoch", "lease_owner",
+        "state", "outcome_reason", "attempts", "next_retry_at", "persisted_at",
+        "created_at_epoch", "expires_at_epoch", "queued_at", "attempt_started_at",
+        "accepted_at", "native_started_at", "acked_at", "replied_at", "batch_ms",
+        "network_ms", "lease_owner", "last_error",
     }
 )
 _OPTIONAL_NUMERIC_DISPATCH_COLS: tuple[str, ...] = (
     "queued_at", "attempt_started_at", "accepted_at", "native_started_at",
     "acked_at", "replied_at", "batch_ms", "network_ms", "next_retry_at",
 )
-
-
-class DbReadonlyAuxError(Exception):
-    """Raised when a read-only SQLite open cannot safely proceed without auxiliary files."""
-
-
-class DbIdentityMismatchError(DbReadonlyAuxError):
-    """Raised when DB or bus directory inode changes during an operation."""
-
-
-class DbCorruptOrInvalidError(Exception):
-    """Raised when a dispatch database file is malformed or not a valid SQLite database."""
-
-
-class DbSchemaDataError(Exception):
-    """Raised when SQLite schema or row values violate expected types or constraints."""
-
-
-class DbBusyError(Exception):
-    """Raised when SQLite or cooperative lock acquisition reports contention."""
 
 
 def classify_sqlite_error(exc: sqlite3.DatabaseError) -> str:
@@ -72,12 +75,9 @@ def classify_sqlite_error(exc: sqlite3.DatabaseError) -> str:
 def raise_classified_sqlite_error(exc: sqlite3.DatabaseError) -> None:
     """Re-raise sqlite3.DatabaseError as the matching typed Fulcrum DB exception."""
     code = classify_sqlite_error(exc)
-    if code == "db_busy":
-        raise DbBusyError(code) from exc
-    if code == "db_schema_corrupt":
-        raise DbSchemaDataError(code) from exc
-    if code == "db_corrupt_or_invalid":
-        raise DbCorruptOrInvalidError(code) from exc
+    if code == "db_busy": raise DbBusyError(code) from exc
+    if code == "db_schema_corrupt": raise DbSchemaDataError(code) from exc
+    if code == "db_corrupt_or_invalid": raise DbCorruptOrInvalidError(code) from exc
     raise DbReadonlyAuxError(code) from exc
 
 
@@ -98,87 +98,13 @@ def parse_sqlite_int(val: object) -> int:
     return val
 
 
-def stat_path_identity(path: Path, *, is_dir: bool = False) -> tuple[int, int] | None:
-    """Return (st_dev, st_ino) for a non-symlink regular file or directory, else None."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or (is_dir and not stat.S_ISDIR(st.st_mode)) or (not is_dir and not stat.S_ISREG(st.st_mode)):
-        return None
-    return (st.st_dev, st.st_ino)
-
-
-# Unconditional child reader: parent NEVER opens/closes configurable regular files (N1 + TOCTOU + dir_fd custody).
-_READ_BYTES_HELPER = r"""
-import os, stat, sys
-target = sys.argv[1]
-max_b, exp_dev, exp_ino, dfd = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-fd = -1
-try:
-    fd = os.open(target, flags, dir_fd=dfd) if dfd >= 0 else os.open(target, flags)
-except FileNotFoundError:
-    sys.exit(10)
-except OSError:
-    sys.exit(11)
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (exp_dev, exp_ino):
-        sys.exit(11)
-    with os.fdopen(fd, "rb") as fh:
-        fd = -1
-        raw = fh.read(max_b + 1)
-    if len(raw) > max_b:
-        sys.exit(12)
-    sys.stdout.buffer.write(raw)
-except OSError:
-    sys.exit(11)
-finally:
-    if fd >= 0:
-        os.close(fd)
-    if dfd >= 0:
-        os.close(dfd)
-"""
-
-
-def read_bounded_bytes_safe(
-    path: Path, *, max_bytes: int, reject_sqlite_magic: bool = True,
-    dir_fd: int | None = None, leaf_name: str | None = None,
-) -> tuple[bytes | None, bool, bool]:
-    """Return (raw_or_none, exists, invalid) reading strictly inside a child subprocess (zero parent fcntl lock loss)."""
-    if dir_fd is not None and leaf_name is not None:
-        try: st = os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError: return None, False, False
-        except OSError: return None, True, True
-        target, dfd = leaf_name, dir_fd
-    else:
-        try: st = os.lstat(path)
-        except FileNotFoundError: return None, False, False
-        except OSError: return None, True, True
-        target, dfd = str(path), -1
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-        return None, True, True
-    pass_fds: tuple[int, ...] = (dfd,) if dfd >= 0 else ()
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-BS", "-c", _READ_BYTES_HELPER, target, str(max_bytes), str(st.st_dev), str(st.st_ino), str(dfd)],
-            pass_fds=pass_fds, check=False, timeout=3.0, capture_output=True,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return None, True, True
-    if proc.returncode == 10:
-        return None, False, False
-    if proc.returncode != 0 or len(proc.stdout) > max_bytes:
-        return None, True, True
-    raw = proc.stdout
-    return (None, True, True) if (reject_sqlite_magic and raw.startswith(_SQLITE_MAGIC)) else (raw, True, False)
-
-
-# 100% descriptor-only os.pread staging: libsqlite3 NEVER opens any path outside stage_dir (N1, D7).
+# 100% descriptor-only os.pread staging with complete write loops and SIGXFSZ handling (N1, D7, R6-05).
 _STAGE_HELPER = r"""
-import fcntl, os, sqlite3, stat, struct, sys, time
+import fcntl, os, signal, sqlite3, stat, struct, sys, time
 from pathlib import Path
+
+if hasattr(signal, "SIGXFSZ"):
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 db = Path(sys.argv[1])
 dst = Path(sys.argv[2])
@@ -198,10 +124,8 @@ def _exists_at(dir_fd: int, name: str) -> bool:
     except FileNotFoundError: return False
 
 def _identity_ok_paths(d_dev: int, d_ino: int, f_dev: int, f_ino: int) -> bool:
-    try:
-        cp, cf = os.lstat(db.parent), os.lstat(db)
-    except OSError:
-        return False
+    try: cp, cf = os.lstat(db.parent), os.lstat(db)
+    except OSError: return False
     return (cp.st_dev, cp.st_ino) == (d_dev, d_ino) and (cf.st_dev, cf.st_ino) == (f_dev, f_ino)
 
 def _acquire_rdlock(target_fd: int, start: int, length: int, deadline: float) -> None:
@@ -219,12 +143,19 @@ def _copy_fd(src_fd: int, src_size: int, out_path: Path) -> None:
         while off < src_size:
             chunk = os.pread(src_fd, min(1048576, src_size - off), off)
             if not chunk: break
-            os.write(out_fd, chunk)
-            off += len(chunk)
+            mv = memoryview(chunk)
+            sent = 0
+            while sent < len(mv):
+                n = os.write(out_fd, mv[sent:])
+                if n <= 0: sys.exit(11)
+                sent += n
+            off += sent
+        if off != src_size or os.fstat(out_fd).st_size != src_size:
+            sys.exit(11)
+    except OSError:
+        sys.exit(11)
     finally:
         os.close(out_fd)
-    if off != src_size:
-        sys.exit(13)
 
 def _sig(s: os.stat_result) -> tuple[int, int, int]:
     return (s.st_ino, s.st_mtime_ns, s.st_size)
@@ -361,9 +292,9 @@ def _make_private_stage_dir() -> Path:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o777) != 0o700:
             raise DbReadonlyAuxError("stage_dir_insecure")
         return stage_path
-    except Exception:
+    except (OSError, DbReadonlyAuxError) as exc:
         _cleanup_stage_dir(stage_path)
-        raise
+        raise DbReadonlyAuxError("stage_dir_unavailable") from exc
 
 
 def _make_memory_ro() -> sqlite3.Connection:
@@ -414,7 +345,7 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
 
 
 def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_tables: bool = False) -> None:
-    """Run full-table SQL-side column, table, and value-type validation without sampling caps (N4)."""
+    """Run full-table SQL-side column, table, and value-type validation without sampling caps (N4, R6-08)."""
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
     if (require_core_tables or bool(tables)) and not ({"routes", "dispatches"} <= tables):
         raise DbSchemaDataError("missing_core_table")
@@ -435,25 +366,35 @@ def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_table
         checks = [
             "typeof(id) != 'integer'", "typeof(attempts) != 'integer'", "attempts < 0",
             "typeof(hop) != 'integer'", "hop < 0", "typeof(source_type) != 'text'",
+            "typeof(event_type) != 'text'", "typeof(sender) != 'text'", "typeof(correlation_id) != 'text'",
             "typeof(expect_reply) != 'integer'", "expect_reply NOT IN (0, 1)",
             "typeof(is_receipt) != 'integer'", "is_receipt NOT IN (0, 1)",
             "typeof(is_terminal_reply) != 'integer'", "is_terminal_reply NOT IN (0, 1)",
             "typeof(message_id) != 'text'", "typeof(recipient) != 'text'", "typeof(route) != 'text'",
             "typeof(state) != 'text'", "typeof(outcome_reason) != 'text'", "typeof(lease_owner) != 'text'",
+            "typeof(last_error) != 'text'",
             "typeof(persisted_at) NOT IN ('integer','real')", "ABS(persisted_at) > 1e100",
             "typeof(created_at_epoch) NOT IN ('integer','real')", "ABS(created_at_epoch) > 1e100",
             "typeof(expires_at_epoch) NOT IN ('integer','real')", "ABS(expires_at_epoch) > 1e100",
         ]
         for opt_col in _OPTIONAL_NUMERIC_DISPATCH_COLS:
-            if opt_col in dcols:
-                checks.append(f"({opt_col} IS NOT NULL AND (typeof({opt_col}) NOT IN ('integer','real') OR ABS({opt_col}) > 1e100))")
-        for opt_txt in ("external_id", "last_error"):
-            if opt_txt in dcols:
-                checks.append(f"({opt_txt} IS NOT NULL AND typeof({opt_txt}) != 'text')")
+            checks.append(f"({opt_col} IS NOT NULL AND (typeof({opt_col}) NOT IN ('integer','real') OR ABS({opt_col}) > 1e100))")
+        if "external_id" in dcols:
+            checks.append("(external_id IS NOT NULL AND typeof(external_id) != 'text')")
         if "ownership_version" in dcols:
             checks.append("typeof(ownership_version) != 'integer'")
         if conn.execute(f"SELECT 1 FROM dispatches WHERE {' OR '.join(checks)} LIMIT 1").fetchone() is not None:
             raise DbSchemaDataError("invalid_dispatches_row")
+    if "observe_decisions" in tables:
+        ocols = {str(r[1]) for r in conn.execute("PRAGMA table_info(observe_decisions)").fetchall()}
+        if not (_REQUIRED_OBSERVE_COLS <= ocols):
+            raise DbSchemaDataError("missing_observe_col")
+        if conn.execute(
+            "SELECT 1 FROM observe_decisions WHERE typeof(id) != 'integer' OR typeof(message_id) != 'text' "
+            "OR typeof(recipient) != 'text' OR typeof(route) != 'text' OR typeof(decision) != 'text' "
+            "OR typeof(reason) != 'text' OR typeof(recorded_at) NOT IN ('integer','real') OR ABS(recorded_at) > 1e100 LIMIT 1"
+        ).fetchone() is not None:
+            raise DbSchemaDataError("invalid_observe_row")
 
 
 def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
@@ -484,92 +425,6 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         conn.close()
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover
-
-
-def verify_private_db_mode_and_identity(db_path: Path, expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None) -> bool:
-    """Pure lstat check verifying directory/DB identities and strict 0600 mode on db and existing auxiliaries."""
-    if expected_bus_id is not None and stat_path_identity(db_path.parent, is_dir=True) != expected_bus_id:
-        return False
-    if expected_db_id is not None and stat_path_identity(db_path) != expected_db_id:
-        return False
-    for suffix in ("", "-wal", "-shm"):
-        p = Path(f"{db_path}{suffix}")
-        try:
-            st = os.lstat(p)
-        except FileNotFoundError:
-            if suffix == "": return False
-            continue
-        except OSError:
-            return False
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o777) != 0o600:
-            return False
-    return True
-
-
-def enforce_private_db_mode(
-    db_path: Path, *, expected_db_id: tuple[int, int] | None = None, expected_bus_id: tuple[int, int] | None = None,
-) -> None:
-    """Strictly enforce 0600 mode on db_path and existing WAL/SHM files while checking bound identities (D2a, N5)."""
-    def _chk_id() -> None:
-        if expected_bus_id is not None and stat_path_identity(db_path.parent, is_dir=True) != expected_bus_id:
-            raise DbIdentityMismatchError("db_identity_mismatch")
-        if expected_db_id is not None and stat_path_identity(db_path) != expected_db_id:
-            raise DbIdentityMismatchError("db_identity_mismatch")
-
-    _chk_id()
-    for suffix in ("", "-wal", "-shm"):
-        p = Path(f"{db_path}{suffix}")
-        try:
-            st = os.lstat(p)
-        except FileNotFoundError as exc:
-            if suffix == "": raise DbReadonlyAuxError("db_missing") from exc
-            continue
-        except OSError as exc:
-            raise DbReadonlyAuxError("db_stat_failed") from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise DbReadonlyAuxError("non_regular_db")
-        if (st.st_mode & 0o777) != 0o600:
-            try:
-                os.chmod(p, 0o600)
-            except OSError as exc:
-                raise DbReadonlyAuxError("db_chmod_failed") from exc
-            _chk_id()
-            try:
-                st2 = os.lstat(p)
-            except OSError as exc:
-                raise DbReadonlyAuxError("db_chmod_failed") from exc
-            if stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode) or (st2.st_mode & 0o777) != 0o600:
-                raise DbReadonlyAuxError("db_chmod_failed")
-    _chk_id()
-
-
-@contextmanager
-def bounded_transaction(directory: Path, *, timeout_s: float = 2.5) -> Iterator[None]:
-    """Acquire directory/.transaction flock(LOCK_EX) with a monotonic deadline (fail closed with DbBusyError)."""
-    lock_path = directory / ".transaction"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise DbBusyError("lock_open_failed") from exc
-    locked = False
-    try:
-        deadline = time.monotonic() + max(0.05, float(timeout_s))
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise DbBusyError("lock_timeout") from exc
-                time.sleep(0.01)
-        yield
-    finally:
-        if locked:
-            try: fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError: pass
-        os.close(fd)
 
 
 def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Callable[[sqlite3.Connection], None], *, pre_link_check: Callable[[], None] | None = None) -> bool:

@@ -74,7 +74,7 @@ def _read_bounded_regular(path: Path, max_bytes: int, *, root: Path | None = Non
         if st.st_size > max_bytes:
             raise ValueError(f"{path.name} exceeds max bytes")
         raw, exists, invalid = read_bounded_bytes_safe(
-            path, max_bytes=max_bytes, reject_sqlite_magic=True, dir_fd=fd, leaf_name=components[-1],
+            path, max_bytes=max_bytes, reject_sqlite_magic=True, dir_fd=fd, leaf_name=components[-1], expected_stat=st,
         )
     if not exists:
         raise FileNotFoundError(str(path))

@@ -31,6 +31,7 @@ from fulcrum.codex_host import (
     APPROVED_DEFAULT_ORIGINS, ClassifierConfig, CodexHostSource, ProbeVerdict,
     inspect_codex_policy_status,
 )
+from fulcrum.codex_io import lstat_file_sig
 from fulcrum.codex_readiness import _read_db_context, _table_exists, inspect_route_capability
 from fulcrum.events_adapters import VALID_ROUTES, resolve_adapter_capabilities
 from fulcrum.events_store import Tx, ensure_schema_in_tx
@@ -96,9 +97,9 @@ def _probe_targets_outside_tx(
     verdicts: dict[str, ProbeVerdict] = {}
     deadline = time.monotonic() + max(0.05, float(total_budget_s))
     origins = clf_cfg.approved_origins if clf_cfg is not None else APPROVED_DEFAULT_ORIGINS
-    max_bytes = clf_cfg.max_bytes if clf_cfg is not None else 8192
+    max_bytes = clf_cfg.max_bytes if (clf_cfg is not None and clf_cfg.max_bytes is not None) else 8192
     exp_host_id = clf_cfg.expected_local_host_id if clf_cfg is not None else None
-    cfg_timeout = clf_cfg.timeout_s if clf_cfg is not None else per_probe_timeout_s
+    cfg_timeout = clf_cfg.timeout_s if (clf_cfg is not None and clf_cfg.timeout_s is not None) else per_probe_timeout_s
     for addr in targets:
         approved_pre = codex_host.resolve_approved_host_source(layout)
         if approved_pre is None:
@@ -208,13 +209,21 @@ def _verify_identities(canonical_db: Path, expected_db_id: tuple[int, int] | Non
 
 
 def _check_phase2_env(layout: StorageLayout, route: str, bus_root: Path, ctx: _Phase2Ctx) -> tuple[Any, Any]:
-    if not inspect_notify_canonical_context(layout):
-        raise _PromotionAbortedError(["non_canonical_bus_db"])
+    # Run external/adapter callbacks FIRST, then bracket all authoritative reads with a pure lstat fence (R6-03).
+    if not _adapter_ready_for_route(layout, route, ctx.adapters):
+        raise _PromotionAbortedError(["no_authorized_local_submitter" if route == "codex_local" else "no_authorized_remote_submitter"])
     approved_now = codex_host.resolve_approved_host_source(layout)
     if approved_now is None:
         raise _PromotionAbortedError(["no_authoritative_host_source"])
     if approved_now is not ctx.host_source:
         raise _PromotionAbortedError(["host_source_conflict"])
+    notify_p, pol_p = layout.config_dir / "notify.json", layout.config_dir / "codex-policy.json"
+    reg_paths = (bus_root / "peers.json", bus_root / "session-policy.json", bus_root / "session-revocations.json")
+    wake_p = bus_root / "wake-dispatch.json"
+    s_notify, s_pol, s_wake = lstat_file_sig(notify_p), lstat_file_sig(pol_p), lstat_file_sig(wake_p)
+    s_reg = tuple(lstat_file_sig(p) for p in reg_paths)
+    if not inspect_notify_canonical_context(layout):
+        raise _PromotionAbortedError(["non_canonical_bus_db"])
     pol_blockers, env_after, pol_digest_after = _check_policy_consistency(layout, explicit_policy=ctx.explicit_policy, explicit_policy_valid=ctx.explicit_policy_valid)
     if pol_blockers:
         raise _PromotionAbortedError(pol_blockers)
@@ -223,11 +232,19 @@ def _check_phase2_env(layout: StorageLayout, route: str, bus_root: Path, ctx: _P
     reg_after = load_registry_snapshot(bus_root)
     if reg_after.corrupt or reg_after.digest != ctx.reg_before_digest:
         raise _PromotionAbortedError(["registry_corrupt" if reg_after.corrupt else "registry_changed"])
-    wake_after = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json")
+    wake_after = snapshot_wake_dispatch_state(wake_p)
     if wake_after.corrupt or wake_after.digest != ctx.wake_before_digest:
         raise _PromotionAbortedError(["wake_state_corrupt" if wake_after.corrupt else "wake_state_changed"])
-    if not _adapter_ready_for_route(layout, route, ctx.adapters):
-        raise _PromotionAbortedError(["no_authorized_local_submitter" if route == "codex_local" else "no_authorized_remote_submitter"])
+    if codex_host.resolve_approved_host_source(layout) is not ctx.host_source:
+        raise _PromotionAbortedError(["host_source_conflict"])
+    if lstat_file_sig(notify_p) != s_notify:
+        raise _PromotionAbortedError(["non_canonical_bus_db"])
+    if lstat_file_sig(pol_p) != s_pol:
+        raise _PromotionAbortedError(["codex_policy_changed"])
+    if tuple(lstat_file_sig(p) for p in reg_paths) != s_reg:
+        raise _PromotionAbortedError(["registry_changed"])
+    if lstat_file_sig(wake_p) != s_wake:
+        raise _PromotionAbortedError(["wake_state_changed"])
     return reg_after, wake_after
 
 
@@ -339,9 +356,10 @@ def _promote_two_phase(
         blockers.append("wake_state_corrupt")
     norm_age = codex_host.normalize_max_age_s(clf_cfg.max_age_s, cap_s=_MAX_AGE_S) if clf_cfg is not None else _MAX_AGE_S
     norm_to = codex_host.normalize_timeout_s(clf_cfg.timeout_s) if clf_cfg is not None else per_probe_timeout_s
+    norm_bytes = codex_host.normalize_max_bytes(clf_cfg.max_bytes) if clf_cfg is not None else 8192
     if norm_age is None:
         blockers.append("no_positive_local_proof")
-    if norm_to is None:
+    if norm_to is None or norm_bytes is None:
         blockers.append("host_source_probe_failed")
     effective_max_age_s = norm_age if norm_age is not None else _MAX_AGE_S
     if blockers:

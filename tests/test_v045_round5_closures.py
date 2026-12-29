@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from fulcrum import codex_context, codex_host, codex_promotion, codex_sqlite, events_store, notify, notify_verify
+from fulcrum import codex_context, codex_host, codex_io, codex_promotion, codex_sqlite, events_store, notify, notify_verify
 from fulcrum.bus import Bus
 from fulcrum.cli import main as cli_main
 from fulcrum.codex_host import build_codex_classifier, resolve_local_host_id
@@ -185,12 +185,18 @@ def test_d3_trace_delay_on_update_routes_and_tight_max_age_s(env: StorageLayout,
     monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _l: exp_src)
 
     orig_open = codex_promotion.open_existing_sqlite_no_pragma
+    trace_hits = {"n": 0}
     def _traced_open(p: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
         c = orig_open(p, busy_timeout_ms=busy_timeout_ms)
-        c.set_trace_callback(lambda stmt: time.sleep(0.24) if stmt.startswith("UPDATE routes SET mode = 'active'") else None)
+        def _trace(stmt: str) -> None:
+            if stmt.startswith("UPDATE routes SET mode = 'active'"):
+                trace_hits["n"] += 1
+                time.sleep(0.24)
+        c.set_trace_callback(_trace)
         return c
     monkeypatch.setattr(codex_promotion, "open_existing_sqlite_no_pragma", _traced_open)
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
+    assert trace_hits["n"] == 1
     assert "stale_host_proof" in json.loads(capsys.readouterr().out)["promotion_blockers"]
     assert pulses == []
     monkeypatch.setattr(codex_promotion, "open_existing_sqlite_no_pragma", orig_open)
@@ -357,18 +363,18 @@ def test_n4_n5_d4_and_bounded_transaction_lock(env: StorageLayout, monkeypatch: 
         c.execute("ALTER TABLE routes RENAME COLUMN updated_at_gone TO updated_at")
         c.commit()
 
-    # N5: chmod PermissionError rolls back AGY promotion before COMMIT; EventDispatcher restores 0644 -> 0600.
+    # N5: fchmod PermissionError rolls back AGY promotion before COMMIT; EventDispatcher restores 0644 -> 0600.
     os.chmod(db_path, 0o644)
-    orig_chmod = os.chmod
-    def _deny_db_chmod(p: Any, m: int, *a: Any, **kw: Any) -> None:
-        if Path(p) == db_path and m == 0o600:
-            raise PermissionError("simulated")
-        return orig_chmod(p, m, *a, **kw)
-    monkeypatch.setattr(os, "chmod", _deny_db_chmod)
+    orig_fchmod = codex_io._fchmod_verified_inode
+    def _deny_db_fchmod(dfd: int, leaf: str, exp_dev: int, exp_ino: int, mode: int = 0o600) -> None:
+        if leaf == db_path.name and mode == 0o600:
+            raise codex_io.DbReadonlyAuxError("db_chmod_failed")
+        return orig_fchmod(dfd, leaf, exp_dev, exp_ino, mode)
+    monkeypatch.setattr(codex_io, "_fchmod_verified_inode", _deny_db_fchmod)
     assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "db_readonly_aux_unavailable"
     assert pulses == []
-    monkeypatch.setattr(os, "chmod", orig_chmod)
+    monkeypatch.setattr(codex_io, "_fchmod_verified_inode", orig_fchmod)
     with EventDispatcher(db_path, layout=env) as disp:
         os.chmod(db_path, 0o644)
         disp.set_route_mode("agy_gui", "active")

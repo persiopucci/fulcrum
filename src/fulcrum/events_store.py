@@ -490,7 +490,9 @@ def cli_events(
                         wake_before = snapshot_wake_dispatch_state(target_db.parent / "wake-dispatch.json") if (is_activate and route in WAKE_RECEIPT_ROUTES) else None
                         if wake_before is not None and wake_before.corrupt:
                             raise WakeStateCorruptError("wake_state_corrupt")
-                        ts = time.time(); ensure_schema_in_tx(conn)
+                        ts = time.time()
+                        validate_db_schema_and_types(conn, require_core_tables=True)
+                        ensure_schema_in_tx(conn)
                         if "ownership_version" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}:
                             conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
                         for rname in VALID_ROUTES: conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, ts))
