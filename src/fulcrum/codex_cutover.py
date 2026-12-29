@@ -287,8 +287,9 @@ def verify_non_codex_post_chmod(
     expected_db_id: tuple[int, int] | None, expected_bus_id: tuple[int, int] | None,
     wake_before: WakeStateSnapshot | None,
 ) -> None:
-    """Re-verify wake digest, notify context, lstat fence, DB identity/0600, and flock liveness (D2a, D5, N5, R7-02)."""
+    """Re-verify flock liveness first, then wake digest, notify context, lstat fence, and DB identity/0600 (R8-04)."""
     from fulcrum.codex_context import verify_private_db_mode_and_identity
+    verify_bounded_transactions_alive()
     blockers = check_non_codex_active_guard_fenced(
         layout, db_path.parent, route,
         expected_wake_digest=(wake_before.digest if wake_before is not None else None),
@@ -298,7 +299,6 @@ def verify_non_codex_post_chmod(
         raise WakeStateCorruptError(blockers[0]) if blockers[0] == "wake_state_corrupt" else ValueError(blockers[0])
     if not verify_private_db_mode_and_identity(db_path, expected_db_id, expected_bus_id):
         raise ValueError("non_canonical_bus_db")
-    verify_bounded_transactions_alive()
 
 
 __all__ = ["capture_sqlite_open_identities", "check_non_codex_active_guard_fenced", "verify_non_codex_post_chmod"]

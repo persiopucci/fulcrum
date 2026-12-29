@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -112,8 +113,8 @@ def test_d2a_late_dir_swap_in_final_env_check_aborts_cli_and_dispatcher(env: Sto
                 bus.root.rename(_backup)
                 bus.root.mkdir(mode=0o700)
                 (bus.root / "peers.json").write_bytes((_backup / "peers.json").read_bytes())
-                with EventDispatcher(bus.root / "dispatch.sqlite3", layout=env):
-                    pass
+                shutil.copyfile(_backup / "dispatch.sqlite3", bus.root / "dispatch.sqlite3")
+                os.chmod(bus.root / "dispatch.sqlite3", 0o600)
             return res
         monkeypatch.setattr(codex_promotion, "_check_phase2_env", _swap_last)
         try:
@@ -262,6 +263,8 @@ def test_d5_agy_prelink_post_reconcile_and_reserved_key(env: StorageLayout, monk
     assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
     assert "non_canonical_bus_db" in json.loads(capsys.readouterr().out)["promotion_blockers"]
     assert pulses == []
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as ro:
+        assert ro.execute("SELECT mode FROM routes WHERE route = 'agy_gui'").fetchone()[0] == "legacy"
     assert cli_main(["events", "revert", "agy_gui", "--json"]) == 0
     capsys.readouterr()
     notify_p.unlink(missing_ok=True)

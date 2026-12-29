@@ -17,7 +17,7 @@ from typing import Any
 from fulcrum import codex_host
 from fulcrum.codex_context import (
     DbBusyError, DbCorruptOrInvalidError, DbIdentityMismatchError, DbReadonlyAuxError,
-    DbSchemaDataError, bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
+    DbSchemaDataError, classify_sqlite_error, enforce_private_db_mode,
     inspect_notify_canonical_context, load_registry_snapshot, open_existing_sqlite_no_pragma,
     open_readonly_sqlite_no_aux, parse_sqlite_float, parse_sqlite_int,
     publish_new_sqlite_atomic, read_bounded_bytes, verify_private_db_mode_and_identity,
@@ -31,7 +31,7 @@ from fulcrum.codex_host import (
     APPROVED_DEFAULT_ORIGINS, ClassifierConfig, CodexHostSource, ProbeVerdict,
     inspect_codex_policy_status,
 )
-from fulcrum.codex_io import capture_sqlite_open_identities, lstat_file_sig, verify_bounded_transactions_alive
+from fulcrum.codex_io import capture_sqlite_open_identities, cooperative_bus_locks, lstat_file_sig, verify_bounded_transactions_alive
 from fulcrum.codex_readiness import _read_db_context, _table_exists, inspect_route_capability
 from fulcrum.events_adapters import VALID_ROUTES, resolve_adapter_capabilities
 from fulcrum.events_store import Tx, ensure_schema_in_tx
@@ -110,12 +110,9 @@ def _probe_targets_outside_tx(
         if rem <= 0.0:
             return verdicts, ["host_source_probe_failed"]
         now_fn = lambda: _now_for_commit(base_ts, t0_mono, has_fixed_now)  # noqa: E731
-        v = codex_host.probe_codex_target_detailed(
-            layout, addr, source=source,
-            timeout_s=min(float(per_probe_timeout_s), float(cfg_timeout), rem),
-            max_age_s=effective_max_age_s, max_bytes=max_bytes,
-            approved_origins=origins, expected_local_host_id=exp_host_id, now_fn=now_fn,
-        )
+        eff_to = min(float(per_probe_timeout_s), float(cfg_timeout), rem)
+        eff_cfg = ClassifierConfig(eff_to, effective_max_age_s, max_bytes, origins, exp_host_id)
+        v = codex_host._probe_with_config(layout, addr, source=source, cfg=eff_cfg, now_fn=now_fn, runner=None)
         approved_post = codex_host.resolve_approved_host_source(layout)
         if approved_post is None:
             return verdicts, ["no_authoritative_host_source"]
@@ -264,7 +261,7 @@ def _commit_existing_db_tx(
     ctx: _Phase2Ctx, verdicts: dict[str, ProbeVerdict], plan: PreparedPromotionPlan,
     base_ts: float, t0_mono: float, has_fixed_now: bool,
 ) -> int:
-    with Tx(conn, lock, exclusive=True):
+    with Tx(conn, lock, exclusive=True, require_locks=True):
         if disp is not None and (getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not conn):
             raise _PromotionAbortedError(["non_canonical_bus_db"])
         if not _verify_identities(canonical_db, expected_db_identity, expected_bus_identity):
@@ -304,6 +301,9 @@ def _commit_existing_db_tx(
             raise _PromotionAbortedError(["route_mode_changed"])
 
         while True:
+            if not _verify_identities(canonical_db, expected_db_identity, expected_bus_identity):
+                raise _PromotionAbortedError(["non_canonical_bus_db"])
+            verify_bounded_transactions_alive()
             try:
                 enforce_private_db_mode(canonical_db, expected_db_id=expected_db_identity, expected_bus_id=expected_bus_identity)
             except DbIdentityMismatchError as exc:
@@ -319,7 +319,6 @@ def _commit_existing_db_tx(
             _check_proofs_fresh(route, verdicts, reg_final, final_ts, max_age_s=ctx.effective_max_age_s)
             late_aged = [(rid,) for rid, min_ts, exp_ts, _m, _r in queued_fresh if exp_ts <= final_ts or (final_ts - min_ts) > plan.fresh_window_s]
             if not late_aged:
-                verify_bounded_transactions_alive()
                 return legacy_marked
             demoted_ids = {rid for (rid,) in late_aged}
             conn.executemany("UPDATE dispatches SET state = 'persisted', outcome_reason = 'legacy_owned', next_retry_at = NULL WHERE id = ? AND lease_owner = ''", late_aged)
@@ -429,7 +428,7 @@ def _promote_two_phase(
         if expected_db_identity is None or expected_bus_identity is None:
             return False, ["non_canonical_bus_db"], 0
         try:
-            with bounded_transaction(layout.state_dir), bounded_transaction(bus_root):
+            with cooperative_bus_locks(layout.state_dir, bus_root):
                 legacy_marked = _commit_existing_db_tx(conn, lock, layout, route, bus_root, canonical_db, disp=disp, expected_db_identity=expected_db_identity, expected_bus_identity=expected_bus_identity, ctx=p2_ctx, verdicts=verdicts, plan=plan, base_ts=base_ts, t0_mono=t0_mono, has_fixed_now=has_fixed_now)
             return True, [], legacy_marked
         except DbBusyError:
@@ -438,17 +437,26 @@ def _promote_two_phase(
             return False, exc.blockers, 0
         except DbSchemaDataError:
             return False, ["db_schema_corrupt"], 0
+        except DbReadonlyAuxError:
+            return False, ["db_readonly_aux_unavailable"], 0
         except sqlite3.DatabaseError as exc:
             return False, [classify_sqlite_error(exc)], 0
 
     if not bus_root.exists():
         ensure_private_dir(bus_root)
     try:
-        with bounded_transaction(layout.state_dir), bounded_transaction(bus_root):
+        with cooperative_bus_locks(layout.state_dir, bus_root):
             cur_bus_id = _stat_id(bus_root, is_dir=True)
             if cur_bus_id is None or (phase1_bus_id is not None and cur_bus_id != phase1_bus_id):
                 return False, ["non_canonical_bus_db"], 0
-            if not canonical_db.exists():
+            try:
+                os.lstat(canonical_db)
+                canonical_exists = True
+            except FileNotFoundError:
+                canonical_exists = False
+            except OSError:
+                return False, ["db_readonly_aux_unavailable"], 0
+            if not canonical_exists:
                 if phase1_db_id is not None or plan.prior_route_state is not None or plan.prior_candidates:
                     return False, ["non_canonical_bus_db"], 0
                 try:
@@ -457,23 +465,31 @@ def _promote_two_phase(
                     _check_proofs_fresh(route, verdicts, reg_after, commit_ts, max_age_s=effective_max_age_s)
 
                     def _init_new_db(new_conn: sqlite3.Connection) -> None:
-                        with Tx(new_conn, exclusive=True):
+                        with Tx(new_conn, exclusive=True, require_locks=True):
                             ensure_schema_in_tx(new_conn)
                             for rname in VALID_ROUTES:
                                 new_conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, commit_ts))
                             new_conn.execute("UPDATE routes SET mode = 'active', updated_at = ? WHERE route = ?", (commit_ts, route))
 
                     def _pre_link_guard() -> None:
+                        verify_bounded_transactions_alive()
                         if not _verify_bus_identity(bus_root, cur_bus_id):
                             raise _PromotionAbortedError(["non_canonical_bus_db"])
                         reg_link, _w = _check_phase2_env(layout, route, bus_root, p2_ctx)
                         _check_proofs_fresh(route, verdicts, reg_link, _now_for_commit(base_ts, t0_mono, has_fixed_now), max_age_s=effective_max_age_s)
-                        verify_bounded_transactions_alive()
 
                     if publish_new_sqlite_atomic(bus_root, canonical_db, _init_new_db, pre_link_check=_pre_link_guard):
                         return True, [], 0
                 except _PromotionAbortedError as exc:
                     return False, exc.blockers, 0
+                except DbBusyError:
+                    return False, ["db_busy"], 0
+                except DbSchemaDataError:
+                    return False, ["db_schema_corrupt"], 0
+                except DbCorruptOrInvalidError:
+                    return False, ["db_corrupt_or_invalid"], 0
+                except DbReadonlyAuxError:
+                    return False, ["db_readonly_aux_unavailable"], 0
                 except sqlite3.DatabaseError as exc:
                     return False, [classify_sqlite_error(exc)], 0
             cur_db_id = _stat_id(canonical_db)
@@ -491,6 +507,8 @@ def _promote_two_phase(
                 return False, ["non_canonical_bus_db"], 0
             except DbReadonlyAuxError:
                 return False, ["db_readonly_aux_unavailable"], 0
+            except sqlite3.DatabaseError as exc:
+                return False, [classify_sqlite_error(exc)], 0
             if not open_valid or opened_db_id != cur_db_id or opened_bus_id != cur_bus_id:
                 try: w_conn.close()
                 except sqlite3.Error: pass

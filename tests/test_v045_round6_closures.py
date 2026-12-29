@@ -148,8 +148,7 @@ def test_d2a_n5_swap_inside_chmod_aborts_all_four_combos(env: StorageLayout, tmp
             bus.root.mkdir(mode=0o700)
             if (backup / "peers.json").exists():
                 (bus.root / "peers.json").write_bytes((backup / "peers.json").read_bytes())
-            with EventDispatcher(bus.root / "dispatch.sqlite3", layout=env):
-                pass
+            shutil.copyfile(backup / "dispatch.sqlite3", bus.root / "dispatch.sqlite3")
             os.chmod(bus.root / "dispatch.sqlite3", 0o644)
         return orig_fchmod(dfd, leaf, exp_dev, exp_ino, mode)
     try:
@@ -281,9 +280,9 @@ def test_d7_live_wal_swap_zero_inotify_and_combined_wal_cap(env: StorageLayout, 
         swap_stmt = f'Path({json.dumps(str(bus.root))}).rename(Path({json.dumps(str(orig_moved))})); Path({json.dumps(str(repl))}).rename(Path({json.dumps(str(bus.root))}))'
         script = (
             "import sys\nfrom pathlib import Path\nfrom fulcrum import codex_sqlite\n"
-            f"old = 'if not _identity_ok_paths(dir_st.st_dev, dir_st.st_ino, st1.st_dev, st1.st_ino): sys.exit(13)'\n"
-            f"assert old in codex_sqlite._STAGE_HELPER\n"
-            f"codex_sqlite._STAGE_HELPER = codex_sqlite._STAGE_HELPER.replace(old, old + '\\n    ' + {swap_stmt!r}, 1)\n"
+            "old = '_acquire_rdlock(shm_fd, 120, 3, deadline)'\n"
+            "assert old in codex_sqlite._STAGE_HELPER\n"
+            f"codex_sqlite._STAGE_HELPER = codex_sqlite._STAGE_HELPER.replace(old, old + '\\n                ' + {swap_stmt!r}, 1)\n"
             "try:\n codex_sqlite.open_readonly_sqlite_no_aux(Path(sys.argv[1])); sys.exit(99)\n"
             "except codex_sqlite.DbBusyError:\n sys.exit(0)\n"
         )
@@ -307,10 +306,10 @@ def test_d7_live_wal_swap_zero_inotify_and_combined_wal_cap(env: StorageLayout, 
     bc.execute("PRAGMA journal_mode=WAL")
     bc.execute("PRAGMA wal_autocheckpoint=0")
     bc.execute("CREATE TABLE routes(route TEXT PRIMARY KEY, mode TEXT, updated_at REAL)")
-    bc.execute("CREATE TABLE blob(b BLOB)")
-    bc.execute("INSERT INTO blob VALUES (zeroblob(35000000))")
+    bc.execute("CREATE TABLE blob(id INTEGER PRIMARY KEY, b BLOB)")
+    bc.execute("INSERT INTO blob VALUES (1, randomblob(35000000))")
     bc.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-    bc.execute("INSERT INTO blob VALUES (zeroblob(35000000))")
+    bc.execute("UPDATE blob SET b = randomblob(35000000) WHERE id = 1")
     wal_size = Path(f"{big_db}-wal").stat().st_size
     db_size = big_db.stat().st_size
     assert db_size < 67_108_864 and wal_size < 67_108_864 and (db_size + wal_size) > 67_108_864

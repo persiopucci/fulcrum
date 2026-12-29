@@ -23,10 +23,12 @@ from fulcrum.codex_io import (
     _fchmod_verified_inode,
     bounded_transaction,
     capture_sqlite_open_identities,
+    check_bounded_transactions_polled,
     enforce_private_db_mode,
     lstat_file_sig,
     open_private_db_prep,
     probe_transaction_busy,
+    prove_sqlite_conn_identity,
     read_bounded_bytes_safe,
     stat_path_identity,
     verify_bounded_transactions_alive,
@@ -36,7 +38,7 @@ from fulcrum.codex_io import (
 
 __all__ = [
     "DbBusyError", "DbCorruptOrInvalidError", "DbIdentityMismatchError", "DbReadonlyAuxError",
-    "DbSchemaDataError", "_fchmod_verified_inode", "bounded_transaction",
+    "DbSchemaDataError", "_fchmod_verified_inode", "apply_route_suspension_tx", "bounded_transaction",
     "capture_sqlite_open_identities", "classify_sqlite_error", "enforce_private_db_mode",
     "init_dispatcher_schema", "lstat_file_sig", "open_existing_sqlite_no_pragma",
     "open_private_db_prep", "open_readonly_sqlite_no_aux", "parse_sqlite_float", "parse_sqlite_int",
@@ -421,6 +423,49 @@ def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_table
             raise DbSchemaDataError("invalid_observe_row")
 
 
+def apply_route_suspension_tx(
+    conn: sqlite3.Connection, route: str, mode: str, ts: float, *, existed_nonempty: bool,
+) -> int:
+    """Persist route suspension/non-active mode without recreating missing core tables on existing DBs (R8-05)."""
+    from fulcrum.events_adapters import VALID_ROUTES
+    from fulcrum.events_store import ensure_schema_in_tx
+    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+    if existed_nonempty or tables:
+        if "routes" not in tables:
+            raise DbSchemaDataError("missing_core_table")
+        rcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(routes)").fetchall()}
+        if not (_REQUIRED_ROUTES_COLS <= rcols):
+            raise DbSchemaDataError("missing_routes_col")
+    else:
+        ensure_schema_in_tx(conn)
+        tables = {"routes", "dispatches", "observe_decisions"}
+    for rname in VALID_ROUTES:
+        conn.execute("INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)", (rname, ts))
+    conn.execute(
+        "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+        (route, mode, ts),
+    )
+    if mode != "legacy" or "dispatches" not in tables:
+        return 0
+    dcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+    if not ({"state", "outcome_reason", "lease_owner", "next_retry_at", "route"} <= dcols):
+        return 0
+    if "ownership_version" in dcols:
+        cur = conn.execute(
+            "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', "
+            "next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'",
+            (ts, route),
+        )
+    else:
+        cur = conn.execute(
+            "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', "
+            "next_retry_at = ? WHERE route = ? AND state = 'attempting'",
+            (ts, route),
+        )
+    return cur.rowcount
+
+
 def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
     """Open an existing SQLite DB with mode=rw without creating files, changing journal_mode, or chmodding."""
     try:
@@ -437,11 +482,7 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
     uri = f"{db_path.resolve().as_uri()}?mode=rw"
     connect_timeout = max(0.05, busy_timeout_ms / 1000.0)
     try:
-        conn = verify_sqlite_connect_inode(
-            expected_id,
-            lambda: sqlite3.connect(uri, uri=True, timeout=connect_timeout, isolation_level=None, check_same_thread=False),
-            db_path=db_path,
-        )
+        conn = sqlite3.connect(uri, uri=True, timeout=connect_timeout, isolation_level=None, check_same_thread=False)
     except sqlite3.DatabaseError as exc:
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover
@@ -450,8 +491,13 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         conn.execute(f"PRAGMA busy_timeout = {max(50, int(busy_timeout_ms))};")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA temp_store = MEMORY;")
+        if not prove_sqlite_conn_identity(conn, db_path, expected_id):
+            raise DbIdentityMismatchError("db_identity_mismatch")
         conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
         return conn
+    except DbIdentityMismatchError:
+        conn.close()
+        raise
     except sqlite3.DatabaseError as exc:
         conn.close()
         raise_classified_sqlite_error(exc)
@@ -459,25 +505,46 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
 
 
 def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Callable[[sqlite3.Connection], None], *, pre_link_check: Callable[[], None] | None = None) -> bool:
-    """Create a fresh 0600 WAL SQLite DB in a temp file and publish via exclusive hard-link."""
-    fd, tmp_name = tempfile.mkstemp(prefix=".dispatch-init-", suffix=".sqlite3", dir=str(bus_root))
-    os.close(fd)
+    """Create a fresh 0600 WAL SQLite DB in a temp file and publish via exclusive hard-link (R8-03, R8-07b)."""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".dispatch-init-", suffix=".sqlite3", dir=str(bus_root))
+        os.close(fd)
+    except OSError as exc:
+        raise DbReadonlyAuxError("db_init_unavailable") from exc
     tmp_path, prev_umask = Path(tmp_name), os.umask(0o077)
     try:
-        os.chmod(tmp_path, 0o600)
-        conn = sqlite3.connect(str(tmp_path), timeout=5.0, isolation_level=None, check_same_thread=False)
         try:
-            conn.row_factory = sqlite3.Row
-            for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "foreign_keys=ON"):
-                conn.execute(f"PRAGMA {p};")
-            init_conn_fn(conn)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        finally:
-            conn.close()
-        with open(tmp_path, "rb") as fh: os.fsync(fh.fileno())
-        if pre_link_check is not None: pre_link_check()
-        try: os.link(tmp_path, target_db); return True
-        except FileExistsError: return False
+            os.chmod(tmp_path, 0o600)
+        except OSError as exc:
+            raise DbReadonlyAuxError("db_init_unavailable") from exc
+        try:
+            conn = sqlite3.connect(str(tmp_path), timeout=5.0, isolation_level=None, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "foreign_keys=ON"):
+                    conn.execute(f"PRAGMA {p};")
+                init_conn_fn(conn)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError as exc:
+            raise_classified_sqlite_error(exc)
+            raise  # pragma: no cover
+        try:
+            with open(tmp_path, "rb") as fh:
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            raise DbReadonlyAuxError("db_init_unavailable") from exc
+        if pre_link_check is not None:
+            pre_link_check()
+        check_bounded_transactions_polled()
+        try:
+            os.link(tmp_path, target_db)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            raise DbReadonlyAuxError("db_init_unavailable") from exc
     finally:
         os.umask(prev_umask)
         for suffix in ("", "-wal", "-shm"):

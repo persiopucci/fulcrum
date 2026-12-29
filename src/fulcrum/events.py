@@ -85,8 +85,11 @@ class EventDispatcher:
             try:
                 _st0 = os.lstat(db_path)
                 existed_nonempty = stat.S_ISREG(_st0.st_mode) and _st0.st_size > 0
-            except OSError:
+            except FileNotFoundError:
                 existed_nonempty = False
+            except OSError:
+                existed_nonempty = True
+            self._existed_nonempty = existed_nonempty
             self.conn, self._db_identity, bus_id, self._db_identity_valid = capture_sqlite_open_identities(db_path, open_private_sqlite)
             self._bus_root_identity = bus_id if db_path.parent.name == "bus-v1" else None
             self._schema_valid_on_open = init_dispatcher_schema(self.conn, self._lock, existed_nonempty=existed_nonempty)
@@ -150,21 +153,31 @@ class EventDispatcher:
         from fulcrum.codex_context import DbIdentityMismatchError, DbSchemaDataError, enforce_private_db_mode, inspect_notify_canonical_context, verify_private_db_mode_and_identity
         from fulcrum.codex_cutover import verify_non_codex_post_chmod
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
-        from fulcrum.codex_sqlite import validate_db_schema_and_types
+        from fulcrum.codex_io import bounded_transaction, cooperative_bus_locks
+        from fulcrum.codex_sqlite import apply_route_suspension_tx, validate_db_schema_and_types
         if mode == "active" and not self._schema_valid_on_open: raise DbSchemaDataError("missing_core_table")
         if mode == "active" and not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
-        with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active")):
-            conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
-            if mode == "active": validate_db_schema_and_types(conn, require_core_tables=True)
-            else: ensure_schema_in_tx(conn)
-            wake_before = snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json") if (mode == "active" and route in WAKE_RECEIPT_ROUTES) else None
-            if mode == "active":
-                self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
-            conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
-            try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
-            except DbIdentityMismatchError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
-            if mode == "active": verify_non_codex_post_chmod(self._layout, self.db_path, route, self._db_identity, self._bus_root_identity, wake_before)
-            elif not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
+        bus_dir = self.db_path.parent
+        def _apply() -> None:
+            with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active"), require_locks=(mode == "active")):
+                conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
+                if mode == "active":
+                    validate_db_schema_and_types(conn, require_core_tables=True); ensure_schema_in_tx(conn)
+                    wake_before = snapshot_wake_dispatch_state(bus_dir / "wake-dispatch.json") if route in WAKE_RECEIPT_ROUTES else None
+                    self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
+                    conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
+                    try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+                    except DbIdentityMismatchError as exc: raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
+                    verify_non_codex_post_chmod(self._layout, self.db_path, route, self._db_identity, self._bus_root_identity, wake_before)
+                else:
+                    apply_route_suspension_tx(conn, route, mode, ts, existed_nonempty=self._existed_nonempty)
+                    try: enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
+                    except DbIdentityMismatchError as exc: raise ValueError("non_canonical_bus_db") from exc
+                    if not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
+        if mode == "active":
+            ctx = cooperative_bus_locks(self._layout.state_dir, bus_dir) if (self._layout.state_dir.is_dir() or bus_dir.name == "bus-v1") else bounded_transaction(bus_dir)
+            with ctx: _apply()
+        else: _apply()
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
             return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
@@ -178,13 +191,10 @@ class EventDispatcher:
         self._ensure_open()
         if route not in VALID_ROUTES: raise ValueError(f"Unknown route {route!r}")
         ts = time.time() if now is None else float(now)
+        from fulcrum.codex_context import enforce_private_db_mode, verify_private_db_mode_and_identity
+        from fulcrum.codex_sqlite import apply_route_suspension_tx
         with self._tx():
-            conn = self._ensure_open()
-            ensure_schema_in_tx(conn)
-            conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
-            cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
-            reconciled = cur.rowcount
-            from fulcrum.codex_context import enforce_private_db_mode, verify_private_db_mode_and_identity
+            reconciled = apply_route_suspension_tx(self._ensure_open(), route, "legacy", ts, existed_nonempty=self._existed_nonempty)
             enforce_private_db_mode(self.db_path, expected_db_id=self._db_identity, expected_bus_id=self._bus_root_identity)
             if not verify_private_db_mode_and_identity(self.db_path, self._db_identity, self._bus_root_identity): raise ValueError("non_canonical_bus_db")
         self.signal_wake()

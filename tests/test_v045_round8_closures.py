@@ -121,36 +121,37 @@ def test_r7_02_flock_helper_sigterm_aborts_promotion(env: StorageLayout, monkeyp
     pulses: list[Path] = []
     monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
     orig_snap = codex_cutover.snapshot_wake_dispatch_state
-    killed = {"done": False}
+    state: dict[str, Any] = {"done": False, "ext_fd": None}
     import fcntl
 
     def _kill_helper(p: Path) -> Any:
         res = orig_snap(p)
-        if not killed["done"]:
-            killed["done"] = True
+        if not state["done"]:
+            state["done"] = True
             procs = codex_io._active_flock_procs()
             assert len(procs) >= 1
             helper = procs[-1]
             assert helper.poll() is None
-            # Before SIGTERM, an external descriptor cannot acquire LOCK_EX.
             ext_fd = os.open(bus.root / ".transaction", os.O_RDWR)
-            try:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                os.kill(helper.pid, signal.SIGTERM)
-                helper.wait(timeout=2.0)
+            with pytest.raises(BlockingIOError):
                 fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                try: fcntl.flock(ext_fd, fcntl.LOCK_UN)
-                except OSError: pass
-                os.close(ext_fd)
+            os.kill(helper.pid, signal.SIGTERM)
+            helper.wait(timeout=2.0)
+            fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state["ext_fd"] = ext_fd
         return res
 
     monkeypatch.setattr(codex_cutover, "snapshot_wake_dispatch_state", _kill_helper)
-    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
-    assert killed["done"] is True
-    assert json.loads(capsys.readouterr().out)["error"] == "db_busy"
-    assert pulses == []
+    try:
+        assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
+        assert state["done"] is True
+        assert json.loads(capsys.readouterr().out)["error"] == "db_busy"
+        assert pulses == []
+    finally:
+        if state["ext_fd"] is not None:
+            try: fcntl.flock(state["ext_fd"], fcntl.LOCK_UN)
+            except OSError: pass
+            os.close(state["ext_fd"])
     with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro:
         assert ro.execute("SELECT mode FROM routes WHERE route = 'agy_gui'").fetchone()[0] == "legacy"
 
@@ -202,17 +203,25 @@ def test_r7_04_corrupt_dispatch_row_never_blocks_revert_legacy_observe(env: Stor
         (["events", "set-mode", "agy_gui", "observe", "--json"], "observe"),
         (["events", "set-mode", "agy_gui", "legacy", "--json"], "legacy"),
     ):
+        with closing(sqlite3.connect(str(db_path))) as c:
+            c.execute("UPDATE routes SET mode = 'active' WHERE route = 'agy_gui'")
+            c.commit()
         assert cli_main(args) == 0
         assert json.loads(capsys.readouterr().out)["mode"] == expected_mode
     # Activating agy_gui MUST still fail closed with db_schema_corrupt.
     assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
-    # Dispatcher set_route_mode observe/legacy also succeed.
+    # Dispatcher revert_route and set_route_mode observe/legacy all succeed starting from active.
     with EventDispatcher(db_path, layout=env) as disp:
-        disp.set_route_mode("agy_gui", "observe")
-        assert disp.route_modes()["agy_gui"] == "observe"
-        disp.set_route_mode("agy_gui", "legacy")
-        assert disp.route_modes()["agy_gui"] == "legacy"
+        for action, exp_mode in (("observe", "observe"), ("legacy", "legacy"), ("revert", "legacy")):
+            with closing(sqlite3.connect(str(db_path))) as c:
+                c.execute("UPDATE routes SET mode = 'active' WHERE route = 'agy_gui'")
+                c.commit()
+            if action == "revert":
+                disp.revert_route("agy_gui")
+            else:
+                disp.set_route_mode("agy_gui", action)
+            assert disp.route_modes()["agy_gui"] == exp_mode
 
 
 @pytest.mark.parametrize("route", ["agy_gui", "codex_local"])
@@ -298,36 +307,55 @@ def test_r7_06_existing_db_missing_tables_rejected_uniformly(env: StorageLayout,
 
 
 def test_r7_07_and_r7_08_single_normalization_and_broker_busy_hardlink(env: StorageLayout, monkeypatch: pytest.MonkeyPatch) -> None:
-    """R7-07: normalize_max_age_s runs once at build time; R7-08: broker_transaction_busy keeps DELETE lock."""
+    """R7-07/R8-06: normalize_* run once at build time even through promotion; R7-08: late .transaction hardlink keeps DELETE lock."""
     bus = _make_bus(env)
     db_path = bus.root / "dispatch.sqlite3"
     with EventDispatcher(db_path, layout=env):
         pass
     src = configure_strict_codex_readiness(env, monkeypatch, local_addrs=[LOCAL])
-    calls = {"n": 0}
-    orig_norm = codex_host.normalize_max_age_s
-    def _counting_norm(*a: Any, **kw: Any) -> Any:
-        calls["n"] += 1
-        return orig_norm(*a, **kw)
-    monkeypatch.setattr(codex_host, "normalize_max_age_s", _counting_norm)
+    calls = {"age": 0, "bytes": 0}
+    orig_norm_age, orig_norm_bytes = codex_host.normalize_max_age_s, codex_host.normalize_max_bytes
+    def _cnt_age(*a: Any, **kw: Any) -> Any:
+        calls["age"] += 1; return orig_norm_age(*a, **kw)
+    def _cnt_bytes(*a: Any, **kw: Any) -> Any:
+        calls["bytes"] += 1; return orig_norm_bytes(*a, **kw)
+    monkeypatch.setattr(codex_host, "normalize_max_age_s", _cnt_age)
+    monkeypatch.setattr(codex_host, "normalize_max_bytes", _cnt_bytes)
     clf = build_codex_classifier(env, source=src, max_age_s=60.0, timeout_s=1.0, max_bytes=8192)
-    assert calls["n"] == 2  # timeout_s + max_age_s once at build time
+    assert calls == {"age": 2, "bytes": 1}
     assert clf(LOCAL) == "local"
-    assert calls["n"] == 2  # zero re-normalization on classify!
+    assert calls == {"age": 2, "bytes": 1}
+    local_ok = CodexDesktopAdapter(submitter=lambda _: AdapterResult("accepted", "ok"))
+    with EventDispatcher(db_path, adapters={"codex_local": local_ok}, layout=env, codex_classifier=clf, host_source=src, codex_policy="strict") as disp:
+        disp.set_route_mode("codex_local", "active")
+    assert calls == {"age": 2, "bytes": 1}
 
-    # R7-08: broker_transaction_busy with .transaction hardlinked to DELETE-mode DB preserves parent lock.
+    # R7-08: broker_transaction_busy with late .transaction hardlink swapped AFTER parent lstat preserves DELETE lock.
     with sqlite3.connect(str(db_path), isolation_level=None) as c:
         assert c.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
     tx_lock = bus.root / ".transaction"
     tx_lock.unlink(missing_ok=True)
-    os.link(db_path, tx_lock)
+    tx_lock.touch()
+    orig_lstat = os.lstat
+    swapped_hl = {"done": False}
+    def _late_link(p: Any, *a: Any, **kw: Any) -> Any:
+        res = orig_lstat(p, *a, **kw)
+        if Path(p) == tx_lock and not swapped_hl["done"]:
+            swapped_hl["done"] = True
+            tx_lock.unlink(missing_ok=True)
+            os.link(db_path, tx_lock)
+        return res
     conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
         assert _other_writer_locked(db_path)
+        monkeypatch.setattr(os, "lstat", _late_link)
         assert events_revalidate.broker_transaction_busy(bus.root) is True
+        monkeypatch.setattr(os, "lstat", orig_lstat)
+        assert swapped_hl["done"] is True
         assert conn.in_transaction and _other_writer_locked(db_path)
         conn.execute("ROLLBACK")
     finally:
+        monkeypatch.setattr(os, "lstat", orig_lstat)
         conn.close()
         tx_lock.unlink(missing_ok=True)
