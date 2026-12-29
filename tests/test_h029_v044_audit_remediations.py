@@ -362,15 +362,10 @@ def test_p1_5_max_attempts_boundary_settles_exhausted_without_corrupting_wake_st
     assert parsed[mid]["status"] == "exhausted" and parsed[mid]["attempts"] == 1_000_000
 
 
-def test_p2_1_fresh_unowned_delivery_reconciled_across_active_promotion_without_releasing_old_stock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_p2_1_fresh_unowned_delivery_reconciled_across_active_promotion_without_releasing_old_stock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P2.1: promoting to active preserves fresh unowned live delivery while marking old stock legacy_owned."""
     from tests._codex_test_helpers import configure_strict_codex_readiness
-
-    bus = _setup_bus(tmp_path)
-    now = time.time()
+    bus, now = _setup_bus(tmp_path), time.time()
     mid_fresh = bus.send(SENDER, LOCAL, "fresh", "c-p21f", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
     mid_old = bus.send(SENDER, LOCAL, "old", "c-p21o", ttl=3600, hop=1, broker_wake=True)["delivered"][LOCAL]
     src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[LOCAL])
@@ -378,10 +373,7 @@ def test_p2_1_fresh_unowned_delivery_reconciled_across_active_promotion_without_
     disp = EventDispatcher(
         bus.root / "dispatch.sqlite3",
         adapters={"codex_local": CodexDesktopAdapter(submitter=lambda i: (calls.append(i.message_id) or AdapterResult("accepted", "ok")))},
-        is_revoked=lambda a: a in bus.revoked_addresses(),
-        layout=bus.layout,
-        host_source=src,
-        codex_policy="strict",
+        is_revoked=lambda a: a in bus.revoked_addresses(), layout=bus.layout, host_source=src, codex_policy="strict",
     )
     try:
         disp.set_route_mode("codex_local", "observe", now=now - 600.0)

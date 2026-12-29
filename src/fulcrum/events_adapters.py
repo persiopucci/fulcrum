@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import http.client
 import json
-import math
 import os
 import socket
 import ssl
@@ -18,6 +17,8 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
+from fulcrum.codex_context import KNOWN_PROMOTION_BLOCKERS, parse_bounded_timeout, safe_expand_path
+
 VALID_ROUTES: tuple[str, ...] = (
     "codex_local",
     "codex_remote",
@@ -26,6 +27,7 @@ VALID_ROUTES: tuple[str, ...] = (
     "grok",
     "muse_mewie",
 )
+_VALID_MODES: frozenset[str] = frozenset({"legacy", "observe", "active"})
 
 
 def route_for_address(address: str, *, is_remote: bool = False, agy_mode: str = "gui") -> str:
@@ -263,15 +265,7 @@ class AgyCliAdapter:
 
 
 def _parse_positive_timeout(raw: Any, default: float = 10.0) -> float | None:
-    if raw is None:
-        return default
-    if isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw) if isinstance(raw, (int, float)) else float(str(raw).strip())
-    except ValueError:
-        return None
-    return val if (math.isfinite(val) and val > 0.0) else None
+    return parse_bounded_timeout(raw, default=default, max_s=3600.0)
 
 
 def _read_bounded_secret(path: Path) -> bytes | None:
@@ -363,13 +357,18 @@ class GrokWebhookAdapter:
         except (TypeError, ValueError, AttributeError):
             return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
 
-        secret_cfg = str(cfg.get("secret_file") or "").strip()
+        secret_cfg_raw = cfg.get("secret_file")
+        if secret_cfg_raw is not None and not isinstance(secret_cfg_raw, str):
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
+        secret_cfg = (secret_cfg_raw or "").strip()
         if (not secret_cfg or secret_cfg == "~/.config/fulcrum/grok-webhook.secret") and secret_dir is not None:
-            secret_path = secret_dir / "grok-webhook.secret"
+            secret_path: Path | None = secret_dir / "grok-webhook.secret"
         elif secret_cfg:
-            secret_path = Path(secret_cfg).expanduser()
+            secret_path = safe_expand_path(secret_cfg)
         else:
             secret_path = Path.home() / ".config" / "fulcrum" / "grok-webhook.secret"
+        if secret_path is None:
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
         return cls(host=host, port=port, path=path, use_tls=(endpoint.scheme == "https"), secret=_read_bounded_secret(secret_path), timeout_s=timeout_s, max_batch=max_batch, wire_format="notify_v1", grok_names=grok_names)
 
     def dispatch(self, item: DispatchTarget, batch: Sequence[DispatchTarget] | None = None) -> AdapterResult:
@@ -583,6 +582,14 @@ def build_capabilities_matrix(
         caps = resolve_adapter_capabilities(route, adapters.get(route) if adapters is not None else None)
         r_info = r_routes.get(route, {}) if isinstance(r_routes, dict) else {}
         is_codex = route in ("codex_local", "codex_remote")
-        blockers = list(r_info.get("promotion_blockers", [])) if isinstance(r_info, dict) else []
-        rows.append({"route": route, "mode": route_modes.get(route, "legacy"), "simulated_verified": bool(sim.get(route, False)), "real_verified": is_real, "status": "verified" if is_real else "limited", "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready, "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only, "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe, "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True, "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False, "promotion_blockers": blockers})
+        raw_mode = route_modes.get(route, "legacy")
+        safe_mode = raw_mode if (isinstance(raw_mode, str) and raw_mode in _VALID_MODES) else "invalid"
+        raw_blockers = r_info.get("promotion_blockers", []) if isinstance(r_info, dict) else []
+        blockers: list[str] = []
+        if isinstance(raw_blockers, (list, tuple)):
+            for b in raw_blockers:
+                sb = b if (isinstance(b, str) and b in KNOWN_PROMOTION_BLOCKERS) else "promotion_blocked"
+                if sb not in blockers:
+                    blockers.append(sb)
+        rows.append({"route": route, "mode": safe_mode, "simulated_verified": bool(sim.get(route, False)), "real_verified": is_real, "status": "verified" if is_real else "limited", "authorized_submitter_ready": bool(r_info.get("authorized_submitter_ready", caps.authorized_submitter_ready)) if isinstance(r_info, dict) else caps.authorized_submitter_ready, "pull_only": bool(r_info.get("pull_only", caps.pull_only)) if isinstance(r_info, dict) else caps.pull_only, "supports_status_probe": bool(r_info.get("supports_status_probe", caps.supports_status_probe)) if isinstance(r_info, dict) else caps.supports_status_probe, "authoritative_source_ready": bool(r_info.get("authoritative_source_ready", src_ready_global)) if is_codex else True, "promotion_ready": bool(r_info.get("promotion_ready", not blockers)) if isinstance(r_info, dict) and r_info else False, "promotion_blockers": blockers})
     return rows

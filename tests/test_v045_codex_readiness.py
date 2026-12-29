@@ -281,26 +281,62 @@ def test_p1_6_malformed_notify_and_fifo_secret_never_block_or_leak(isolated_env:
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 0
 
 
-def test_p2_7_refused_cli_promotion_never_creates_or_mutates_db(isolated_env: StorageLayout, capsys: pytest.CaptureFixture[str]) -> None:
-    """P2 #7: refused promotion leaves absent DB absent, 5-route DB with 5 routes, complete DB byte-identical."""
+def test_p2_7_refused_cli_promotion_never_creates_or_mutates_db(isolated_env: StorageLayout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """P2 #7 + D7: refused promotion leaves absent DB absent, 5-route DB with 5 routes, full WAL/DELETE DB byte-identical, zero pulses."""
+    from fulcrum import events_store
+
+    pulses: list[Path] = []
+    monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
     bus_root = isolated_env.state_dir / "bus-v1"
     bus_root.mkdir(parents=True, exist_ok=True)
     db_path = bus_root / "dispatch.sqlite3"
     assert not db_path.exists()
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
-    assert not db_path.exists()
+    assert not db_path.exists() and pulses == []
     assert json.loads(capsys.readouterr().out)["error"] == "promotion_blocked"
 
+    # Full 6-route + 1-dispatch closed WAL DB stays byte-identical with zero -wal/-shm files created.
+    with EventDispatcher(db_path, layout=isolated_env) as disp:
+        disp.persist_intent(DispatchTarget("00000000-0000-4000-8000-000000000077", LOCAL_ADDR, "codex_local", "wake", SENDER, "c-p27", 1, time.time(), time.time() + 3600), signal=False)
+    for suf in ("-wal", "-shm"):
+        assert not Path(f"{db_path}{suf}").exists()
+    sha_wal = _db_sha(db_path)
+    assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
+    capsys.readouterr()
+    assert _db_sha(db_path) == sha_wal and pulses == []
+    assert not Path(f"{db_path}-wal").exists() and not Path(f"{db_path}-shm").exists()
+
+    # Same full DB converted to DELETE journal stays DELETE and byte-identical on late refusal (D7).
+    with sqlite3.connect(str(db_path)) as c:
+        assert c.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
+        c.commit()
+    sha_del = _db_sha(db_path)
+    bus = _make_bus(isolated_env)
+    host_id = resolve_local_host_id(isolated_env)
+    configure_strict_codex_readiness(isolated_env, monkeypatch, local_addrs=[LOCAL_ADDR])
+    def _revoke_mid(addr: str, _t: float) -> dict[str, Any]:
+        (bus.root / "session-revocations.json").write_text(json.dumps([LOCAL_ADDR]), encoding="utf-8")
+        return make_host_record(addr, "local", host_id, time.time())
+    monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _l: _revoke_mid)
+    assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
+    assert "registry_changed" in json.loads(capsys.readouterr().out)["promotion_blockers"]
+    assert _db_sha(db_path) == sha_del and pulses == []
+    with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro:
+        assert ro.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    (bus.root / "session-revocations.json").unlink(missing_ok=True)
+
     # Partial 5-route DB stays exactly 5 routes.
+    db_path.unlink()
     with sqlite3.connect(str(db_path)) as c:
         c.execute("CREATE TABLE routes (route TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_at REAL NOT NULL)")
         for r in ("codex_local", "codex_remote", "agy_gui", "agy_cli", "grok"):
             c.execute("INSERT INTO routes VALUES (?, 'legacy', 1.0)", (r,))
         c.commit()
     sha_before = _db_sha(db_path)
+    monkeypatch.setattr(codex_host, "resolve_approved_host_source", lambda _l: None)
     assert cli_main(["events", "set-mode", "codex_local", "active", "--json"]) == 1
     capsys.readouterr()
-    assert _db_sha(db_path) == sha_before
+    assert _db_sha(db_path) == sha_before and pulses == []
     with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro:
         assert ro.execute("SELECT COUNT(*) FROM routes").fetchone()[0] == 5
 
@@ -404,15 +440,21 @@ def test_p2_10_11_12_13_dispatcher_flag_sanitization_ro_dir_and_telemetry(isolat
         pass
     for suf in ("-wal", "-shm"):
         Path(f"{ro_db}{suf}").unlink(missing_ok=True)
+    # In a writable 0700 dir, all three readers leave zero -wal/-shm files (D7).
+    before_rw = sorted(p.name for p in ro_dir.iterdir())
+    for sub in (["readiness", "--json"], ["routes"], ["dispatch-metrics"]):
+        assert cli_main(["events", *sub, "--db", str(ro_db)]) == 0
+        capsys.readouterr()
+        assert sorted(p.name for p in ro_dir.iterdir()) == before_rw
     ro_dir.chmod(0o500)
     try:
         before_entries = sorted(p.name for p in ro_dir.iterdir())
-        rc = cli_main(["events", "readiness", "--db", str(ro_db), "--json"])
-        out_ro = capsys.readouterr().out
-        after_entries = sorted(p.name for p in ro_dir.iterdir())
-        assert before_entries == after_entries
-        if rc != 0:
-            assert rc == 1 and json.loads(out_ro)["error"] == "db_readonly_aux_unavailable"
+        for sub in (["readiness", "--json"], ["routes"], ["dispatch-metrics"]):
+            rc = cli_main(["events", *sub, "--db", str(ro_db)])
+            out_ro = capsys.readouterr().out
+            assert sorted(p.name for p in ro_dir.iterdir()) == before_entries
+            if os.geteuid() != 0:
+                assert rc == 1 and json.loads(out_ro)["error"] == "db_readonly_aux_unavailable"
     finally:
         ro_dir.chmod(0o700)
 

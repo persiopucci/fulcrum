@@ -58,6 +58,8 @@ class _SpyAdapter:
         fn = getattr(self._inner, "has_authorized_submitter", None)
         return bool(fn()) if callable(fn) else False
 
+    def capabilities(self) -> Any: return self._inner.capabilities()
+
 
 class _SequenceClassifier:
     """Returns a scripted sequence of classifications (repeating last item when exhausted)."""
@@ -690,12 +692,7 @@ def test_valid_receipt_baseline_accepted(tmp_path: Path) -> None:
         _valid_receipt_bytes(unexpected=1),
     ],
 )
-def test_defect2_corrupt_wake_state_fails_closed_without_crash(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    corrupt_bytes: bytes,
-) -> None:
+def test_defect2_corrupt_wake_state_fails_closed_without_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, corrupt_bytes: bytes) -> None:
     monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
     bus = _setup_bus(tmp_path)
     local_calls: list[tuple[str, str]] = []
@@ -759,8 +756,10 @@ def test_defect2_corrupt_wake_state_fails_closed_without_crash(
         router.events.close()
 
 
-def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: Path) -> None:
+def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: Path, monkeypatch: Any) -> None:
+    from tests._codex_test_helpers import configure_strict_codex_readiness
     bus = _setup_bus(tmp_path)
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[LOCAL], durable_addrs=[DURABLE])
     local_calls: list[tuple[str, str]] = []
     remote_calls: list[tuple[str, str]] = []
     local_entries: list[tuple[str, str]] = []
@@ -780,15 +779,12 @@ def test_defect2_legacy_to_active_promotion_and_inherited_classifier(tmp_path: P
     mid_dur = sent_dur["delivered"][DURABLE]
 
     disp = EventDispatcher(
-        bus.root / "dispatch.sqlite3",
-        is_revoked=lambda a: a in bus.revoked_addresses(),
-        codex_classifier=_fixture_classifier,
+        bus.root / "dispatch.sqlite3", is_revoked=lambda a: a in bus.revoked_addresses(),
+        layout=bus.layout, host_source=src, codex_policy="strict",
     )
-    _wire_spy_adapters(
-        disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake"
-    )
+    _wire_spy_adapters(disp, local_calls, remote_calls, local_entries, remote_entries, remote_endpoint="https://127.0.0.1:9/fake")
     try:
-        seed_route_mode_sql(disp, "codex_local", "active")
+        disp.set_route_mode("codex_local", "active")
         disp.set_route_mode("codex_remote", "legacy")
         # Omit codex_classifier= so recover_signed_inbox inherits disp._codex_classifier.
         # mid_loc was already persisted atomically as legacy_owned by WakeQueue before dispatch.

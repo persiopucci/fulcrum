@@ -12,8 +12,8 @@ from fulcrum.bus import Bus
 from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import AdapterResult, CodexDesktopAdapter, CodexRemoteAdapter, DispatchTarget
 from fulcrum.storage import StorageLayout
-from tests._codex_test_helpers import seed_route_mode_sql
 from fulcrum.wake import WakeQueue
+from tests._codex_test_helpers import configure_strict_codex_readiness, seed_route_mode_sql
 
 LOCAL = "codex:00000000-0000-4000-8000-000000000011"
 DURABLE = "codex:00000000-0000-4000-8000-000000000022"
@@ -96,11 +96,12 @@ def test_regression_bug1_unverified_row_between_verify_and_reserve(tmp_path: Pat
         router.events.close()
 
 
-def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Path) -> None:
+def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Path, monkeypatch: Any) -> None:
     """Bug B: legacy->active promotion during WakeQueue.attempt must never double-deliver."""
     import fulcrum.wake as wake_mod
-
+    from fulcrum.codex_host import build_codex_classifier
     bus = _setup_bus(tmp_path)
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[LOCAL, DURABLE])
     sent = bus.send(SENDER, LOCAL, "race-2", "c-bug2", ttl=3600, hop=1, broker_wake=True)
     mid = sent["delivered"][LOCAL]
     # Ensure no SQLite row exists yet (crash-after-envelope condition).
@@ -125,19 +126,15 @@ def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Pa
         remote_calls.append((item.recipient, item.message_id))
         return AdapterResult(outcome="accepted", reason="spy_remote_accepted")
 
-    clf = lambda _addr: "local"  # noqa: E731
+    clf = build_codex_classifier(bus.layout, source=src)
     wq = WakeQueue(bus, dispatch=_fake_legacy, codex_classifier=clf)
     disp = EventDispatcher(
         db_path,
         adapters={
             "codex_local": CodexDesktopAdapter(submitter=_fake_worker_local),
-            "codex_remote": CodexRemoteAdapter(
-                authorized_endpoint="https://127.0.0.1:9/authorized",
-                submitter=_fake_remote,
-            ),
+            "codex_remote": CodexRemoteAdapter(authorized_endpoint="https://127.0.0.1:9/authorized", submitter=_fake_remote),
         },
-        is_revoked=lambda a: a in bus.revoked_addresses(),
-        codex_classifier=clf,
+        is_revoked=lambda a: a in bus.revoked_addresses(), layout=bus.layout, host_source=src, codex_policy="strict",
     )
 
     entered_barrier = threading.Barrier(2, timeout=5.0)
@@ -169,7 +166,7 @@ def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Pa
         def _t2() -> None:
             try:
                 entered_barrier.wait()
-                disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
+                disp.set_route_mode("codex_local", "active")
                 recover_signed_inbox(bus, disp, codex_classifier=clf)
                 outcomes["worker_ran"] = disp.run_once(worker_id="w1")
                 release_barrier.wait()
@@ -201,23 +198,23 @@ def test_regression_bug2_legacy_to_active_promotion_double_delivery(tmp_path: Pa
         disp.close()
 
 
-def test_regression_bug2_reverse_ordering_and_with_existing_row(tmp_path: Path) -> None:
+def test_regression_bug2_reverse_ordering_and_with_existing_row(tmp_path: Path, monkeypatch: Any) -> None:
     """Reverse ordering: legacy acquires ownership first; active promotion must not steal it."""
     import fulcrum.wake as wake_mod
+    from fulcrum.codex_host import build_codex_classifier
     from fulcrum.codex_ownership import LEGACY_LEASE_ACCEPTED
-
     bus = _setup_bus(tmp_path)
+    src = configure_strict_codex_readiness(bus.layout, monkeypatch, local_addrs=[LOCAL, DURABLE])
     sent = bus.send(SENDER, LOCAL, "race-rev", "c-bug2-rev", ttl=3600, hop=1, broker_wake=True)
     mid = sent["delivered"][LOCAL]
     legacy_calls: list[tuple[str, str]] = []
     worker_calls: list[tuple[str, str]] = []
-    clf = lambda _a: "local"  # noqa: E731
+    clf = build_codex_classifier(bus.layout, source=src)
 
     disp = EventDispatcher(
         bus.root / "dispatch.sqlite3",
         adapters={"codex_local": CodexDesktopAdapter(submitter=lambda i: (worker_calls.append((i.recipient, i.message_id)) or AdapterResult("accepted", "ok")))},
-        is_revoked=lambda a: a in bus.revoked_addresses(),
-        codex_classifier=clf,
+        is_revoked=lambda a: a in bus.revoked_addresses(), layout=bus.layout, host_source=src, codex_policy="strict",
     )
     entered = threading.Barrier(2, timeout=5.0)
     release = threading.Barrier(2, timeout=5.0)
@@ -240,7 +237,7 @@ def test_regression_bug2_reverse_ordering_and_with_existing_row(tmp_path: Path) 
         def _t_promote() -> None:
             try:
                 entered.wait()
-                disp.conn.execute("INSERT OR REPLACE INTO routes(route, mode, updated_at) VALUES ('codex_local', 'active', 1.0)"); disp.conn.commit()
+                disp.set_route_mode("codex_local", "active")
                 recover_signed_inbox(bus, disp, codex_classifier=clf)
                 disp.run_once(worker_id="w1")
                 release.wait()

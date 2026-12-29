@@ -447,9 +447,23 @@ class CodexClassifierTelemetry:
                 self._failures[safe_failure] += 1
             if latency_ms is not None and math.isfinite(latency_ms) and latency_ms >= 0.0:
                 self._latencies_ms.append(latency_ms)
-            if observed_at_epoch is not None and math.isfinite(observed_at_epoch) and observed_at_epoch > 0.0 and (self._last_observed_at_epoch is None or observed_at_epoch > self._last_observed_at_epoch):
+            if (
+                safe_kind in ("local", "durable", "unknown")
+                and safe_failure in (None, "stale_observation")
+                and observed_at_epoch is not None
+                and math.isfinite(observed_at_epoch)
+                and observed_at_epoch > 0.0
+                and (self._last_observed_at_epoch is None or observed_at_epoch > self._last_observed_at_epoch)
+            ):
                 self._last_observed_at_epoch = observed_at_epoch
-            if valid_proof_at_epoch is not None and math.isfinite(valid_proof_at_epoch) and valid_proof_at_epoch > 0.0 and (self._last_valid_proof_at_epoch is None or valid_proof_at_epoch > self._last_valid_proof_at_epoch):
+            if (
+                safe_kind in ("local", "durable")
+                and safe_failure is None
+                and valid_proof_at_epoch is not None
+                and math.isfinite(valid_proof_at_epoch)
+                and valid_proof_at_epoch > 0.0
+                and (self._last_valid_proof_at_epoch is None or valid_proof_at_epoch > self._last_valid_proof_at_epoch)
+            ):
                 self._last_valid_proof_at_epoch = valid_proof_at_epoch
 
     def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
@@ -482,12 +496,16 @@ class CodexClassifierFn(Protocol):
 
 class _BoundCodexClassifier:
     """Callable wrapper exposing aggregate telemetry and authoritative-source introspection."""
-    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None]) -> None:
-        self._fn, self._telemetry, self._source_getter = fn, telemetry, source_getter
+    def __init__(self, fn: Callable[[str], CodexTargetKind], telemetry: CodexClassifierTelemetry, source_getter: Callable[[], CodexHostSource | None], layout: StorageLayout) -> None:
+        self._fn, self._telemetry, self._source_getter, self._layout = fn, telemetry, source_getter, layout
     def __call__(self, address: str) -> CodexTargetKind: return self._fn(address)
     def telemetry_snapshot(self, *, now: float | None = None) -> dict[str, Any]: return self._telemetry.snapshot(now=now)
     def underlying_source(self) -> CodexHostSource | None: return self._source_getter()
-    def has_authoritative_source(self) -> bool: return callable(self._source_getter())
+    def has_callable_source(self) -> bool: return callable(self._source_getter())
+    def has_authoritative_source(self) -> bool:
+        src = self._source_getter()
+        approved = resolve_approved_host_source(self._layout)
+        return bool(callable(src) and approved is not None and src is approved)
 
 
 def probe_codex_target_detailed(
@@ -572,4 +590,4 @@ def build_codex_classifier(
         telemetry.record(v.kind, failure=v.failure, latency_ms=v.latency_ms, observed_at_epoch=v.valid_obs_epoch, valid_proof_at_epoch=v.valid_proof_epoch)
         return v.kind
 
-    return _BoundCodexClassifier(_classify, telemetry, _get_source)
+    return _BoundCodexClassifier(_classify, telemetry, _get_source, layout)

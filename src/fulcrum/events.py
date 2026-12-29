@@ -88,9 +88,12 @@ class EventDispatcher:
         self._wake_w: int | None = None
         self._inotify_fd: int | None = None
         self._extra_wake_fd: int | None = extra_wake_fd
+        self._db_identity: tuple[int, int] | None = None
         self._closed = False
         try:
             self.conn = open_private_sqlite(db_path)
+            st = os.lstat(db_path)
+            self._db_identity = (st.st_dev, st.st_ino)
             self.conn.executescript(SCHEMA_SQL)
             ensure_ownership_schema(self.conn, self._lock)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
@@ -106,33 +109,26 @@ class EventDispatcher:
                 else ("strict" if self._codex_classifier is not None else resolve_codex_policy(self._layout))
             )
             self._remote_submitter_ready = remote_submitter_ready
-            self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
-            self.max_attempts = max(1, int(max_attempts))
-            self.max_hops = max(1, int(max_hops))
-            self.base_backoff_s = max(0.01, float(base_backoff_s))
-            self.safety_reconcile_s = max(0.1, float(safety_reconcile_s))
+            self.max_inflight_per_recipient, self.max_attempts = max(1, int(max_inflight_per_recipient)), max(1, int(max_attempts))
+            self.max_hops, self.base_backoff_s, self.safety_reconcile_s = max(1, int(max_hops)), max(0.01, float(base_backoff_s)), max(0.1, float(safety_reconcile_s))
             self.legacy_inbox_dir = legacy_inbox_dir
             self._legacy_cursor: dict[str, tuple[int, int]] = {}
             self._wake_r, self._wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
             self._inotify_fd = open_inotify(legacy_inbox_dir)
-            self._rr_cursor = 0
-            self._empty_queue_ai_calls = 0
+            self._rr_cursor, self._empty_queue_ai_calls = 0, 0
             init_default_routes(self.conn, self._lock)
         except Exception:
             self.close()
             raise
 
-    def __enter__(self) -> EventDispatcher:
-        return self
-
+    def __enter__(self) -> EventDispatcher: return self
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None: self.close()
-
     def __del__(self) -> None: self.close()
-
-    def _tx(self) -> Tx:
-        assert self.conn is not None
-        return Tx(self.conn, self._lock)
-
+    def _ensure_open(self) -> sqlite3.Connection:
+        if self._closed or self.conn is None:
+            raise ValueError("EventDispatcher is closed")
+        return self.conn
+    def _tx(self) -> Tx: return Tx(self._ensure_open(), self._lock)
     def close(self) -> None:
         if self._closed:
             return
@@ -159,6 +155,7 @@ class EventDispatcher:
                 raise
 
     def set_route_mode(self, route: str, mode: str, *, now: float | None = None) -> None:
+        self._ensure_open()
         if route not in VALID_ROUTES:
             raise ValueError(f"Unknown route {route!r}")
         if mode not in ROUTE_MODES:
@@ -168,29 +165,36 @@ class EventDispatcher:
             promote_codex_route_dispatcher(self, route, now=now)
             return
         with self._tx():
+            conn = self._ensure_open()
             ts = time.time() if now is None else float(now)
-            assert self.conn is not None
             if mode == "active":
-                promote_route_to_active_tx(self.conn, route, ts, db_path=self.db_path)
-            self.conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
+                if self._db_identity is not None and self.db_path.parent.name == "bus-v1":
+                    try:
+                        cur_st = os.lstat(self.db_path)
+                        if (cur_st.st_dev, cur_st.st_ino) != self._db_identity:
+                            raise ValueError("Cannot promote route to active: non_canonical_bus_db")
+                    except OSError as exc:
+                        raise ValueError("Cannot promote route to active: non_canonical_bus_db") from exc
+                promote_route_to_active_tx(conn, route, ts, db_path=self.db_path)
+            conn.execute("INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at", (route, mode, ts))
     def has_remote_submitter(self) -> bool:
         if self._remote_submitter_ready is not None:
             return bool(self._remote_submitter_ready()) if callable(self._remote_submitter_ready) else bool(self._remote_submitter_ready)
         return dispatcher_has_remote_submitter(self)
     def route_modes(self) -> dict[str, str]:
         with self._lock:
-            assert self.conn is not None
-            return {row["route"]: row["mode"] for row in self.conn.execute("SELECT route, mode FROM routes ORDER BY route").fetchall()}
+            return {row["route"]: row["mode"] for row in self._ensure_open().execute("SELECT route, mode FROM routes ORDER BY route").fetchall()}
 
     def revert_route(self, route: str, *, now: float | None = None) -> dict[str, int]:
         """Suspend new dispatches on route, reconcile attempting rows, and restore legacy mode."""
+        self._ensure_open()
         if route not in VALID_ROUTES:
             raise ValueError(f"Unknown route {route!r}")
         ts = time.time() if now is None else float(now)
         with self._tx():
-            assert self.conn is not None
-            self.conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
-            cur = self.conn.execute(
+            conn = self._ensure_open()
+            conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
+            cur = conn.execute(
                 "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
                 "lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 "
                 "WHERE route = ? AND state = 'attempting'",
@@ -228,7 +232,7 @@ class EventDispatcher:
         reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else (outcome_reason_override or "")))
         assert self.conn is not None
         inserted_new, eff = persist_intent_resolved_tx(
-            self.conn, self._lock, target, event_type=event_type, expect_reply=expect_reply,
+            self._ensure_open(), self._lock, target, event_type=event_type, expect_reply=expect_reply,
             is_receipt=is_receipt, is_terminal_reply=is_terminal_reply, source_type=source_type,
             signal=signal, reason=reason, ts=ts, authoritative_route=authoritative_route,
         )
@@ -582,12 +586,11 @@ class EventDispatcher:
         return True
     def get_record(self, message_id: str, recipient: str, event_type: str = "wake") -> dict[str, Any] | None:
         with self._lock:
-            assert self.conn is not None
-            row = self.conn.execute("SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?", (message_id, recipient, event_type)).fetchone()
+            row = self._ensure_open().execute("SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?", (message_id, recipient, event_type)).fetchone()
             return dict(row) if row is not None else None
 
     def metrics_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         with self._lock:
-            assert self.conn is not None
-            readiness = summarize_dispatcher_readiness(self._codex_policy, self._adapters, self._codex_classifier, now=now)
-            return query_metrics_snapshot(self.conn, self.route_modes(), self._empty_queue_ai_calls, now=now, codex_readiness=readiness)
+            conn = self._ensure_open()
+            readiness = summarize_dispatcher_readiness(self._codex_policy, self._adapters, self._codex_classifier, layout=self._layout, host_source=self._host_source, now=now)
+            return query_metrics_snapshot(conn, self.route_modes(), self._empty_queue_ai_calls, now=now, codex_readiness=readiness)
