@@ -480,13 +480,19 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
             raise DbIdentityMismatchError("db_identity_mismatch")
         conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
         return conn
-    except DbIdentityMismatchError:
-        conn.close()
-        raise
     except sqlite3.DatabaseError as exc:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover
+    except Exception:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        raise
 
 
 def _unlink_if_id(bus_dfd: int, leaf: str, expected_id: tuple[int, int]) -> None:
@@ -549,8 +555,16 @@ def publish_new_sqlite_atomic(bus_root: Path, target_db: Path, init_conn_fn: Cal
         try: os.link(tmp_path.name, target_db.name, src_dir_fd=bus_dfd, dst_dir_fd=bus_dfd)
         except FileExistsError: return False
         except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
-        try: pst = os.stat(target_db.name, dir_fd=bus_dfd, follow_symlinks=False)
-        except OSError as exc: raise DbReadonlyAuxError("db_init_unavailable") from exc
+        try:
+            pst = os.stat(target_db.name, dir_fd=bus_dfd, follow_symlinks=False)
+        except OSError as exc:
+            _unlink_if_id(bus_dfd, target_db.name, tmp_id)
+            try:
+                if os.fstat(sync_fd).st_nlink >= 2:
+                    os.unlink(target_db.name, dir_fd=bus_dfd)
+            except OSError:
+                pass
+            raise DbReadonlyAuxError("db_init_unavailable") from exc
         if (pst.st_dev, pst.st_ino) != tmp_id or pst.st_nlink != 2 or (pst.st_mode & 0o777) != 0o600 or pst.st_size < 100:
             _unlink_if_id(bus_dfd, target_db.name, tmp_id); raise DbReadonlyAuxError("db_init_unavailable")
         return True

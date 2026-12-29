@@ -333,3 +333,59 @@ def test_r10_p3_busy_timeout_zero_verify_inode_close_and_prep_early_return(
     with pytest.raises(codex_io.DbReadonlyAuxError):
         codex_sqlite.publish_new_sqlite_atomic(bus.root, target, lambda c: c.execute("CREATE TABLE t(x)"), pre_link_check=_plant_wal)
     assert not target.exists()
+
+
+def test_r11_post_link_stat_eio_rolls_back_and_open_existing_closes_conn(
+    env: StorageLayout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R11-01/R11-02: post-link stat EIO unlinks target DB (no pulse); prove errors close existing SQLite conn."""
+    import errno
+    from fulcrum import codex_sqlite
+
+    bus = _make_bus(env)
+    db_path = bus.root / "dispatch.sqlite3"
+    assert not db_path.exists()
+    pulses: list[Path] = []
+    monkeypatch.setattr(events_store, "_pulse_events_wake", pulses.append)
+    orig_stat = os.stat
+    injected = {"count": 0, "linked_seen": False}
+
+    def _stat_eio_after_link(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+        if path == db_path.name and kw.get("dir_fd") is not None:
+            st = orig_stat(path, *a, **kw)
+            if st.st_nlink >= 2:
+                injected["linked_seen"] = True
+            injected["count"] += 1
+            raise OSError(errno.EIO, "transient stat EIO after link")
+        return orig_stat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", _stat_eio_after_link)
+    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "db_readonly_aux_unavailable"
+    assert injected["linked_seen"] is True and injected["count"] >= 2
+    assert not db_path.exists()
+    assert pulses == []
+
+    # R11-02: DbBusyError and DbReadonlyAuxError from prove_sqlite_conn_identity must close conn.
+    monkeypatch.setattr(os, "stat", orig_stat)
+    with EventDispatcher(db_path, layout=env):
+        pass
+    orig_connect = sqlite3.connect
+    for err_cls, msg in ((codex_io.DbBusyError, "busy"), (codex_io.DbReadonlyAuxError, "readonly")):
+        holder: dict[str, sqlite3.Connection] = {}
+
+        def _capture_connect(*a: Any, _h: dict[str, sqlite3.Connection] = holder, **kw: Any) -> sqlite3.Connection:
+            conn = orig_connect(*a, **kw)
+            _h["conn"] = conn
+            return conn
+
+        def _raise_err(*_a: Any, _cls: type[Exception] = err_cls, _msg: str = msg, **_kw: Any) -> bool:
+            raise _cls(_msg)
+
+        monkeypatch.setattr(sqlite3, "connect", _capture_connect)
+        monkeypatch.setattr(codex_sqlite, "prove_sqlite_conn_identity", _raise_err)
+        with pytest.raises(err_cls):
+            codex_sqlite.open_existing_sqlite_no_pragma(db_path, busy_timeout_ms=50)
+        with pytest.raises(sqlite3.ProgrammingError):
+            holder["conn"].execute("SELECT 1")
