@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import fcntl
-import os
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -17,22 +14,9 @@ WAKE_RECEIPT_ROUTES = frozenset({"agy_gui", "agy_cli", "codex_local", "codex_rem
 
 
 def broker_transaction_busy(bus_root: Path) -> bool:
-    """Check the broker's envelope-to-intent critical section without waiting under SQLite."""
-    try:
-        fd = os.open(bus_root / ".transaction", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return True
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except OSError:
-        return True
-    finally:
-        os.close(fd)
+    """Check the broker's envelope-to-intent critical section without dropping parent POSIX locks (R7-08)."""
+    from fulcrum.codex_io import probe_transaction_busy
+    return probe_transaction_busy(bus_root)
 
 
 def freeze_corrupt_wake_state_in_tx(conn: sqlite3.Connection) -> None:

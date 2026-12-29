@@ -81,6 +81,30 @@ def test_n1_policy_hardlink_toctou_and_dir_fd_custody(env: StorageLayout, tmp_pa
         conn.close()
         pol_p.unlink(missing_ok=True)
 
+    # Late swap of regular codex-policy.json to a hardlink to the DB right before _READ_BYTES_HELPER runs.
+    pol_p.write_text('{"codex_policy":"strict"}', encoding="utf-8")
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    orig_sub_run = subprocess.run
+    swapped_pol = {"done": False}
+    def _late_link_policy(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if not swapped_pol["done"] and isinstance(cmd, (list, tuple)) and len(cmd) >= 5 and cmd[3] == codex_io._READ_BYTES_HELPER and str(pol_p) in str(cmd[4]):
+            swapped_pol["done"] = True
+            pol_p.unlink()
+            os.link(db_path, pol_p)
+        return orig_sub_run(cmd, *a, **kw)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        assert _other_writer_locked(db_path)
+        monkeypatch.setattr(subprocess, "run", _late_link_policy)
+        res = codex_io.read_bounded_bytes_safe(pol_p, max_bytes=4096)
+        assert swapped_pol["done"] is True and res == (None, True, True)
+        assert conn.in_transaction and _other_writer_locked(db_path)
+        conn.execute("ROLLBACK")
+    finally:
+        monkeypatch.setattr(subprocess, "run", orig_sub_run)
+        conn.close()
+        pol_p.unlink(missing_ok=True)
+
     # N1-additional: swapping parent dir to symlink before child read MUST still return original dir inode data.
     orig_dir = tmp_path / "custody-orig"
     alt_dir = tmp_path / "custody-alt"
@@ -275,7 +299,7 @@ def test_d7_live_wal_swap_zero_inotify_and_combined_wal_cap(env: StorageLayout, 
             shutil.rmtree(bus.root, ignore_errors=True)
             orig_moved.rename(bus.root)
 
-    # Combined main + WAL > 64 MiB rejected even when main file is small (~40 KiB).
+    # Combined main + WAL > 64 MiB rejected even when EACH file individually is below 64 MiB.
     big_wal = tmp_path / "big-wal-bus"
     big_wal.mkdir(mode=0o700)
     big_db = big_wal / "dispatch.sqlite3"
@@ -284,8 +308,12 @@ def test_d7_live_wal_swap_zero_inotify_and_combined_wal_cap(env: StorageLayout, 
     bc.execute("PRAGMA wal_autocheckpoint=0")
     bc.execute("CREATE TABLE routes(route TEXT PRIMARY KEY, mode TEXT, updated_at REAL)")
     bc.execute("CREATE TABLE blob(b BLOB)")
-    bc.execute("INSERT INTO blob VALUES (zeroblob(67500000))")
-    assert big_db.stat().st_size < 1_000_000 and Path(f"{big_db}-wal").stat().st_size > 67_108_864
+    bc.execute("INSERT INTO blob VALUES (zeroblob(35000000))")
+    bc.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    bc.execute("INSERT INTO blob VALUES (zeroblob(35000000))")
+    wal_size = Path(f"{big_db}-wal").stat().st_size
+    db_size = big_db.stat().st_size
+    assert db_size < 67_108_864 and wal_size < 67_108_864 and (db_size + wal_size) > 67_108_864
     try:
         assert cli_main(["events", "routes", "--db", str(big_db)]) == 1
         assert json.loads(capsys.readouterr().out)["error"] == "db_readonly_aux_unavailable"

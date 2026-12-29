@@ -7,6 +7,7 @@ import os
 import re
 import select
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -21,7 +22,6 @@ from fulcrum.events_metrics import KNOWN_OUTCOME_REASONS
 from fulcrum.codex_ownership import (
     VerifiedCodexRow,
     dispatcher_has_remote_submitter,
-    ensure_ownership_schema,
     is_codex_row_verified_for_reserve,
     reconcile_legacy_claims_before_reserve,
 )
@@ -31,8 +31,8 @@ from fulcrum.events_revalidate import (
     WAKE_RECEIPT_ROUTES, broker_transaction_busy, freeze_corrupt_wake_state_in_tx, revalidate_before_effect_tx,
 )
 from fulcrum.events_store import (
-    ROUTE_MODES, SCHEMA_SQL, STATES, Tx, apply_individual_results, cli_events,
-    fetch_active_candidate_page, init_default_routes, insert_observe_decisions,
+    ROUTE_MODES, STATES, Tx, apply_individual_results, cli_events, ensure_schema_in_tx,
+    fetch_active_candidate_page, insert_observe_decisions,
     load_reservation_state, open_inotify, open_private_sqlite, query_metrics_snapshot,
     row_to_target, scan_legacy_inbox_dir,
 )
@@ -59,57 +59,41 @@ class EventDispatcher:
     """Persistent WAL event-driven dispatcher with single-route ownership and reconciliation."""
 
     def __init__(
-        self,
-        db_path: Path,
-        *,
-        adapters: dict[str, RouteAdapter] | None = None,
-        is_revoked: Callable[[str], bool] | None = None,
-        max_inflight_per_recipient: int = 2,
-        max_attempts: int = 5,
-        max_hops: int = 4,
-        base_backoff_s: float = 1.0,
-        safety_reconcile_s: float = 15.0,
-        legacy_inbox_dir: Path | None = None,
-        extra_wake_fd: int | None = None,
-        codex_classifier: Callable[[str], str] | None = None,
-        codex_policy: str | None = None,
-        remote_submitter_ready: Callable[[], bool] | bool | None = None,
-        layout: StorageLayout | None = None,
-        host_source: CodexHostSource | None = None,
+        self, db_path: Path, *, adapters: dict[str, RouteAdapter] | None = None,
+        is_revoked: Callable[[str], bool] | None = None, max_inflight_per_recipient: int = 2,
+        max_attempts: int = 5, max_hops: int = 4, base_backoff_s: float = 1.0,
+        safety_reconcile_s: float = 15.0, legacy_inbox_dir: Path | None = None,
+        extra_wake_fd: int | None = None, codex_classifier: Callable[[str], str] | None = None,
+        codex_policy: str | None = None, remote_submitter_ready: Callable[[], bool] | bool | None = None,
+        layout: StorageLayout | None = None, host_source: CodexHostSource | None = None,
     ) -> None:
         self.db_path = db_path
         self._layout = layout if layout is not None else StorageLayout.resolve()
-        self._host_source = host_source
-        self._explicit_codex_policy_arg = codex_policy
+        self._host_source, self._explicit_codex_policy_arg = host_source, codex_policy
         self._codex_policy_valid = codex_policy is None or codex_policy in ("transition_observe", "strict")
-        self._lock = threading.RLock()
-        self.conn: sqlite3.Connection | None = None
+        self._lock, self.conn = threading.RLock(), None
         self._wake_r: int | None = None
         self._wake_w: int | None = None
         self._inotify_fd: int | None = None
-        self._extra_wake_fd: int | None = extra_wake_fd
+        self._extra_wake_fd = extra_wake_fd
         self._db_identity: tuple[int, int] | None = None
         self._bus_root_identity: tuple[int, int] | None = None
-        self._db_identity_valid = False
-        self._closed = False
+        self._db_identity_valid = self._schema_valid_on_open = self._closed = False
         try:
             from fulcrum.codex_cutover import capture_sqlite_open_identities
+            from fulcrum.codex_sqlite import init_dispatcher_schema
+            try:
+                _st0 = os.lstat(db_path)
+                existed_nonempty = stat.S_ISREG(_st0.st_mode) and _st0.st_size > 0
+            except OSError:
+                existed_nonempty = False
             self.conn, self._db_identity, bus_id, self._db_identity_valid = capture_sqlite_open_identities(db_path, open_private_sqlite)
             self._bus_root_identity = bus_id if db_path.parent.name == "bus-v1" else None
-            self.conn.executescript(SCHEMA_SQL)
-            ensure_ownership_schema(self.conn, self._lock)
+            self._schema_valid_on_open = init_dispatcher_schema(self.conn, self._lock, existed_nonempty=existed_nonempty)
             self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
             self._is_revoked = is_revoked or (lambda _addr: False)
-            self._codex_classifier = (
-                build_codex_classifier(self._layout, source=host_source)
-                if (codex_classifier is None and host_source is not None)
-                else codex_classifier
-            )
-            self._codex_policy = (
-                ("strict" if codex_policy not in ("transition_observe", "strict") else codex_policy)
-                if codex_policy is not None
-                else ("strict" if self._codex_classifier is not None else resolve_codex_policy(self._layout))
-            )
+            self._codex_classifier = build_codex_classifier(self._layout, source=host_source) if (codex_classifier is None and host_source is not None) else codex_classifier
+            self._codex_policy = (("strict" if not self._codex_policy_valid else codex_policy) if codex_policy is not None else ("strict" if self._codex_classifier is not None else resolve_codex_policy(self._layout)))
             self._remote_submitter_ready = remote_submitter_ready
             self.max_inflight_per_recipient, self.max_attempts = max(1, int(max_inflight_per_recipient)), max(1, int(max_attempts))
             self.max_hops, self.base_backoff_s, self.safety_reconcile_s = max(1, int(max_hops)), max(0.01, float(base_backoff_s)), max(0.1, float(safety_reconcile_s))
@@ -118,7 +102,6 @@ class EventDispatcher:
             self._wake_r, self._wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
             self._inotify_fd = open_inotify(legacy_inbox_dir)
             self._rr_cursor, self._empty_queue_ai_calls = 0, 0
-            init_default_routes(self.conn, self._lock)
         except Exception:
             self.close()
             raise
@@ -164,14 +147,16 @@ class EventDispatcher:
         if mode == "active" and route in ("codex_local", "codex_remote"):
             from fulcrum.codex_promotion import promote_codex_route_dispatcher
             promote_codex_route_dispatcher(self, route, now=now); return
-        from fulcrum.codex_context import DbIdentityMismatchError, enforce_private_db_mode, inspect_notify_canonical_context, verify_private_db_mode_and_identity
+        from fulcrum.codex_context import DbIdentityMismatchError, DbSchemaDataError, enforce_private_db_mode, inspect_notify_canonical_context, verify_private_db_mode_and_identity
         from fulcrum.codex_cutover import verify_non_codex_post_chmod
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
         from fulcrum.codex_sqlite import validate_db_schema_and_types
+        if mode == "active" and not self._schema_valid_on_open: raise DbSchemaDataError("missing_core_table")
         if mode == "active" and not inspect_notify_canonical_context(self._layout): raise ValueError("Cannot promote route to active: non_canonical_bus_db")
         with Tx(self._ensure_open(), self._lock, exclusive=(mode == "active")):
             conn, ts = self._ensure_open(), (time.time() if now is None else float(now))
-            validate_db_schema_and_types(conn, require_core_tables=True)
+            if mode == "active": validate_db_schema_and_types(conn, require_core_tables=True)
+            else: ensure_schema_in_tx(conn)
             wake_before = snapshot_wake_dispatch_state(self.db_path.parent / "wake-dispatch.json") if (mode == "active" and route in WAKE_RECEIPT_ROUTES) else None
             if mode == "active":
                 self._check_bound_identity(); promote_route_to_active_tx(conn, route, ts, db_path=self.db_path, wake_snap=wake_before)
@@ -195,6 +180,7 @@ class EventDispatcher:
         ts = time.time() if now is None else float(now)
         with self._tx():
             conn = self._ensure_open()
+            ensure_schema_in_tx(conn)
             conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
             cur = conn.execute("UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', lease_owner = '', next_retry_at = ?, ownership_version = ownership_version + 1 WHERE route = ? AND state = 'attempting'", (ts, route))
             reconciled = cur.rowcount

@@ -120,13 +120,10 @@ class Tx:
 
 
 def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
-    """Open WAL SQLite database pre-created with 0600 permissions inside a 0700 parent dir."""
+    """Open WAL SQLite database pre-created with 0600 permissions inside a 0700 parent dir (R7-05)."""
+    from fulcrum.codex_io import open_private_db_prep
     ensure_private_dir(db_path.parent)
-    if not db_path.exists():
-        fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-    if db_path.stat().st_mode & 0o777 != 0o600:
-        os.chmod(db_path, 0o600)
+    open_private_db_prep(db_path)
     prev_umask = os.umask(0o077)
     try:
         conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
@@ -415,10 +412,10 @@ def cli_events(
     from fulcrum.codex_context import (
         DbBusyError, DbCorruptOrInvalidError, DbIdentityMismatchError, DbReadonlyAuxError,
         DbSchemaDataError, bounded_transaction, classify_sqlite_error, enforce_private_db_mode,
-        inspect_notify_canonical_context, open_existing_sqlite_no_pragma,
-        open_readonly_sqlite_no_aux, publish_new_sqlite_atomic, validate_db_schema_and_types,
-        verify_private_db_mode_and_identity,
+        open_existing_sqlite_no_pragma, open_readonly_sqlite_no_aux, publish_new_sqlite_atomic,
+        validate_db_schema_and_types, verify_private_db_mode_and_identity,
     )
+    from fulcrum.codex_io import capture_sqlite_open_identities, verify_bounded_transactions_alive
     import stat as _stat
 
     def _emit_err(err: str, *, blockers: list[str] | None = None) -> int:
@@ -432,7 +429,10 @@ def cli_events(
     bus_root = layout.state_dir / "bus-v1"
     target_db = Path(db_path) if db_path else (bus_root / "dispatch.sqlite3")
     if cmd in ("set-mode", "revert"):
-        from fulcrum.codex_cutover import WakeStateCorruptError, promote_route_to_active_tx, validate_canonical_bus_db, verify_non_codex_post_chmod
+        from fulcrum.codex_cutover import (
+            WakeStateCorruptError, check_non_codex_active_guard_fenced, promote_route_to_active_tx,
+            validate_canonical_bus_db, verify_non_codex_post_chmod,
+        )
         from fulcrum.codex_guard import snapshot_wake_dispatch_state
         from fulcrum.events_revalidate import WAKE_RECEIPT_ROUTES
         try: target_db = validate_canonical_bus_db(bus_root, target_db)
@@ -441,25 +441,27 @@ def cli_events(
         if cmd == "set-mode" and mode == "active" and route in ("codex_local", "codex_remote"):
             from fulcrum.codex_promotion import promote_codex_route_cli
             ready_ok, blockers, reconciled_legacy = promote_codex_route_cli(layout, route, target_db)
-            if not ready_ok: return _emit_err("promotion_blocked", blockers=blockers)
+            if not ready_ok:
+                err_code = blockers[0] if (len(blockers) == 1 and blockers[0].startswith("db_")) else "promotion_blocked"
+                return _emit_err(err_code, blockers=blockers)
             _pulse_events_wake(target_db)
             print(json.dumps({"route": route, "mode": mode, "legacy_marked": reconciled_legacy}, indent=2, sort_keys=True, allow_nan=False))
             return 0
         is_activate = cmd == "set-mode" and mode == "active"
-        def _active_guard_blockers() -> list[str]:
-            if not inspect_notify_canonical_context(layout): return ["non_canonical_bus_db"]
-            if route in WAKE_RECEIPT_ROUTES and snapshot_wake_dispatch_state(target_db.parent / "wake-dispatch.json").corrupt: return ["wake_state_corrupt"]
-            return []
-        if is_activate and (b := _active_guard_blockers()): return _emit_err("promotion_blocked", blockers=b)
+        def _guard(exp_digest: str | None = None) -> list[str]:
+            return check_non_codex_active_guard_fenced(layout, bus_root, route, expected_wake_digest=exp_digest, snap_fn=snapshot_wake_dispatch_state)
+        if is_activate and (b := _guard()): return _emit_err("promotion_blocked", blockers=b)
         lock = threading.RLock()
         if not bus_root.exists(): ensure_private_dir(bus_root)
         try:
             with bounded_transaction(bus_root):
                 bus_id = _stat_id(bus_root, is_dir=True)
                 if bus_id is None: return _emit_err("promotion_blocked", blockers=["non_canonical_bus_db"])
-                if is_activate and (b := _active_guard_blockers()): return _emit_err("promotion_blocked", blockers=b)
+                if is_activate and (b := _guard()): return _emit_err("promotion_blocked", blockers=b)
                 if not target_db.exists():
                     ts_new = time.time()
+                    wake_init = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json") if (is_activate and route in WAKE_RECEIPT_ROUTES) else None
+                    if wake_init is not None and wake_init.corrupt: return _emit_err("promotion_blocked", blockers=["wake_state_corrupt"])
                     def _init_db(new_conn: sqlite3.Connection) -> None:
                         with Tx(new_conn):
                             ensure_schema_in_tx(new_conn)
@@ -467,7 +469,8 @@ def cli_events(
                             new_conn.execute("UPDATE routes SET mode = ?, updated_at = ? WHERE route = ?", (mode if cmd == "set-mode" else "legacy", ts_new, route))
                     def _pre_link() -> None:
                         if _stat_id(bus_root, is_dir=True) != bus_id: raise ValueError("non_canonical_bus_db")
-                        if is_activate and (gb := _active_guard_blockers()): raise ValueError(gb[0])
+                        if is_activate and (gb := _guard(wake_init.digest if wake_init is not None else None)): raise ValueError(gb[0])
+                        verify_bounded_transactions_alive()
                     try: published = publish_new_sqlite_atomic(bus_root, target_db, _init_db, pre_link_check=_pre_link)
                     except ValueError as exc: return _emit_err("promotion_blocked", blockers=[str(exc)])
                     if published:
@@ -475,23 +478,27 @@ def cli_events(
                         _pulse_events_wake(target_db); print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False)); return 0
                 db_id = _stat_id(target_db)
                 if db_id is None: return _emit_err("db_readonly_aux_unavailable")
-                try: conn = open_existing_sqlite_no_pragma(target_db)
+                try: conn, opened_db_id, opened_bus_id, open_valid = capture_sqlite_open_identities(target_db, open_existing_sqlite_no_pragma)
                 except DbBusyError: return _emit_err("db_busy")
                 except DbSchemaDataError: return _emit_err("db_schema_corrupt")
                 except DbCorruptOrInvalidError: return _emit_err("db_corrupt_or_invalid")
+                except DbIdentityMismatchError: return _emit_err("promotion_blocked", blockers=["non_canonical_bus_db"])
                 except DbReadonlyAuxError: return _emit_err("db_readonly_aux_unavailable")
+                if not open_valid or opened_db_id != db_id or opened_bus_id != bus_id:
+                    try: conn.close()
+                    except sqlite3.Error: pass
+                    return _emit_err("promotion_blocked", blockers=["non_canonical_bus_db"])
                 late_blocker: list[str] | None = None
                 try:
                     with Tx(conn, lock, exclusive=is_activate):
                         if _stat_id(target_db) != db_id or _stat_id(bus_root, is_dir=True) != bus_id:
                             late_blocker = ["non_canonical_bus_db"]; raise ValueError("non_canonical_bus_db")
-                        if is_activate and (gb := _active_guard_blockers()):
+                        if is_activate and (gb := _guard()):
                             late_blocker = gb; raise ValueError(gb[0])
                         wake_before = snapshot_wake_dispatch_state(target_db.parent / "wake-dispatch.json") if (is_activate and route in WAKE_RECEIPT_ROUTES) else None
-                        if wake_before is not None and wake_before.corrupt:
-                            raise WakeStateCorruptError("wake_state_corrupt")
+                        if wake_before is not None and wake_before.corrupt: raise WakeStateCorruptError("wake_state_corrupt")
                         ts = time.time()
-                        validate_db_schema_and_types(conn, require_core_tables=True)
+                        if is_activate: validate_db_schema_and_types(conn, require_core_tables=True)
                         ensure_schema_in_tx(conn)
                         if "ownership_version" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}:
                             conn.execute("ALTER TABLE dispatches ADD COLUMN ownership_version INTEGER NOT NULL DEFAULT 0")
@@ -512,6 +519,7 @@ def cli_events(
                             except ValueError as exc: late_blocker = [str(exc)]; raise
                         elif not verify_private_db_mode_and_identity(target_db, db_id, bus_id):
                             late_blocker = ["non_canonical_bus_db"]; raise ValueError("non_canonical_bus_db")
+                        else: verify_bounded_transactions_alive()
                 except DbIdentityMismatchError: return _emit_err("promotion_blocked", blockers=["non_canonical_bus_db"])
                 except WakeStateCorruptError: return _emit_err("promotion_blocked", blockers=["wake_state_corrupt"])
                 except DbSchemaDataError: return _emit_err("db_schema_corrupt")

@@ -324,7 +324,7 @@ def evaluate_codex_readiness(
     fresh_addrs: list[str] = []
     if conn is not None:
         try:
-            modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(conn, base_ts)
+            modes, guard_holds, reconcilable, fresh_addrs, schema_corrupt = _read_db_context(conn, base_ts, require_core_tables=True)
         except DbSchemaDataError:
             schema_corrupt = True
         except sqlite3.DatabaseError as exc:

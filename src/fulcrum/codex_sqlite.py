@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -21,20 +22,28 @@ from fulcrum.codex_io import (
     DbSchemaDataError,
     _fchmod_verified_inode,
     bounded_transaction,
+    capture_sqlite_open_identities,
     enforce_private_db_mode,
     lstat_file_sig,
+    open_private_db_prep,
+    probe_transaction_busy,
     read_bounded_bytes_safe,
     stat_path_identity,
+    verify_bounded_transactions_alive,
     verify_private_db_mode_and_identity,
+    verify_sqlite_connect_inode,
 )
 
 __all__ = [
     "DbBusyError", "DbCorruptOrInvalidError", "DbIdentityMismatchError", "DbReadonlyAuxError",
-    "DbSchemaDataError", "_fchmod_verified_inode", "bounded_transaction", "classify_sqlite_error",
-    "enforce_private_db_mode", "lstat_file_sig", "open_existing_sqlite_no_pragma",
-    "open_readonly_sqlite_no_aux", "parse_sqlite_float", "parse_sqlite_int",
-    "publish_new_sqlite_atomic", "raise_classified_sqlite_error", "read_bounded_bytes_safe",
-    "stat_path_identity", "validate_db_schema_and_types", "verify_private_db_mode_and_identity",
+    "DbSchemaDataError", "_fchmod_verified_inode", "bounded_transaction",
+    "capture_sqlite_open_identities", "classify_sqlite_error", "enforce_private_db_mode",
+    "init_dispatcher_schema", "lstat_file_sig", "open_existing_sqlite_no_pragma",
+    "open_private_db_prep", "open_readonly_sqlite_no_aux", "parse_sqlite_float", "parse_sqlite_int",
+    "probe_transaction_busy", "publish_new_sqlite_atomic", "raise_classified_sqlite_error",
+    "read_bounded_bytes_safe", "stat_path_identity", "validate_db_schema_and_types",
+    "verify_bounded_transactions_alive", "verify_private_db_mode_and_identity",
+    "verify_sqlite_connect_inode",
 ]
 
 _MAX_RAM_SNAP_BYTES = 67_108_864
@@ -344,10 +353,25 @@ def open_readonly_sqlite_no_aux(db_path: Path, *, max_ram_bytes: int = _MAX_RAM_
         raise
 
 
+def init_dispatcher_schema(conn: sqlite3.Connection, lock: threading.RLock, *, existed_nonempty: bool) -> bool:
+    """Create schema for new DBs, migrate intact existing DBs, and refuse recreating dropped core tables (R7-06)."""
+    from fulcrum.codex_ownership import ensure_ownership_schema
+    from fulcrum.events_store import SCHEMA_SQL, init_default_routes
+    if existed_nonempty:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+        if not ({"routes", "dispatches", "observe_decisions"} <= tables):
+            return False
+    else:
+        conn.executescript(SCHEMA_SQL)
+    ensure_ownership_schema(conn, lock)
+    init_default_routes(conn, lock)
+    return True
+
+
 def validate_db_schema_and_types(conn: sqlite3.Connection, *, require_core_tables: bool = False) -> None:
-    """Run full-table SQL-side column, table, and value-type validation without sampling caps (N4, R6-08)."""
+    """Run full-table SQL-side column, table, and value-type validation without sampling caps (N4, R6-08, R7-06)."""
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
-    if (require_core_tables or bool(tables)) and not ({"routes", "dispatches"} <= tables):
+    if (require_core_tables or bool(tables)) and not ({"routes", "dispatches", "observe_decisions"} <= tables):
         raise DbSchemaDataError("missing_core_table")
     if "routes" in tables:
         rcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(routes)").fetchall()}
@@ -409,8 +433,15 @@ def open_existing_sqlite_no_pragma(db_path: Path, *, busy_timeout_ms: int = 5000
         raise DbReadonlyAuxError("non_regular_db")
     if 0 < st.st_size < 100:
         raise DbCorruptOrInvalidError("invalid_sqlite_header")
+    expected_id = (st.st_dev, st.st_ino)
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
+    connect_timeout = max(0.05, busy_timeout_ms / 1000.0)
     try:
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=max(0.05, busy_timeout_ms / 1000.0), isolation_level=None, check_same_thread=False)
+        conn = verify_sqlite_connect_inode(
+            expected_id,
+            lambda: sqlite3.connect(uri, uri=True, timeout=connect_timeout, isolation_level=None, check_same_thread=False),
+            db_path=db_path,
+        )
     except sqlite3.DatabaseError as exc:
         raise_classified_sqlite_error(exc)
         raise  # pragma: no cover

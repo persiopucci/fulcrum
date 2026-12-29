@@ -31,7 +31,7 @@ from fulcrum.codex_host import (
     APPROVED_DEFAULT_ORIGINS, ClassifierConfig, CodexHostSource, ProbeVerdict,
     inspect_codex_policy_status,
 )
-from fulcrum.codex_io import lstat_file_sig
+from fulcrum.codex_io import capture_sqlite_open_identities, lstat_file_sig, verify_bounded_transactions_alive
 from fulcrum.codex_readiness import _read_db_context, _table_exists, inspect_route_capability
 from fulcrum.events_adapters import VALID_ROUTES, resolve_adapter_capabilities
 from fulcrum.events_store import Tx, ensure_schema_in_tx
@@ -272,7 +272,7 @@ def _commit_existing_db_tx(
         reg_after, wake_after = _check_phase2_env(layout, route, bus_root, ctx)
         commit_ts = _now_for_commit(base_ts, t0_mono, has_fixed_now)
         effective_kinds = _check_proofs_fresh(route, verdicts, reg_after, commit_ts, max_age_s=ctx.effective_max_age_s)
-        _modes, _gh, _rec, fresh_after, schema_corrupt = _read_db_context(conn, commit_ts)
+        _modes, _gh, _rec, fresh_after, schema_corrupt = _read_db_context(conn, commit_ts, require_core_tables=True)
         if schema_corrupt:
             raise _PromotionAbortedError(["db_schema_corrupt"])
         cur_route_state, _cur_rows, cur_candidates = _read_route_and_candidates(conn, route)
@@ -319,6 +319,7 @@ def _commit_existing_db_tx(
             _check_proofs_fresh(route, verdicts, reg_final, final_ts, max_age_s=ctx.effective_max_age_s)
             late_aged = [(rid,) for rid, min_ts, exp_ts, _m, _r in queued_fresh if exp_ts <= final_ts or (final_ts - min_ts) > plan.fresh_window_s]
             if not late_aged:
+                verify_bounded_transactions_alive()
                 return legacy_marked
             demoted_ids = {rid for (rid,) in late_aged}
             conn.executemany("UPDATE dispatches SET state = 'persisted', outcome_reason = 'legacy_owned', next_retry_at = NULL WHERE id = ? AND lease_owner = ''", late_aged)
@@ -354,9 +355,9 @@ def _promote_two_phase(
     wake_before = snapshot_wake_dispatch_state(bus_root / "wake-dispatch.json")
     if wake_before.corrupt:
         blockers.append("wake_state_corrupt")
-    norm_age = codex_host.normalize_max_age_s(clf_cfg.max_age_s, cap_s=_MAX_AGE_S) if clf_cfg is not None else _MAX_AGE_S
-    norm_to = codex_host.normalize_timeout_s(clf_cfg.timeout_s) if clf_cfg is not None else per_probe_timeout_s
-    norm_bytes = codex_host.normalize_max_bytes(clf_cfg.max_bytes) if clf_cfg is not None else 8192
+    norm_age = (min(clf_cfg.max_age_s, _MAX_AGE_S) if clf_cfg.max_age_s is not None else None) if clf_cfg is not None else _MAX_AGE_S
+    norm_to = clf_cfg.timeout_s if clf_cfg is not None else per_probe_timeout_s
+    norm_bytes = clf_cfg.max_bytes if clf_cfg is not None else 8192
     if norm_age is None:
         blockers.append("no_positive_local_proof")
     if norm_to is None or norm_bytes is None:
@@ -375,14 +376,19 @@ def _promote_two_phase(
             with lock:
                 if getattr(disp, "_closed", False) or getattr(disp, "conn", None) is not disp_conn:
                     return False, ["non_canonical_bus_db"], 0
-                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(disp_conn, base_ts)
+                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(disp_conn, base_ts, require_core_tables=True)
                 if schema_corrupt:
                     return False, ["db_schema_corrupt"], 0
                 prior_route_state, candidate_rows, _pc = _read_route_and_candidates(disp_conn, route)
         else:
+            try:
+                _dst = os.lstat(canonical_db)
+                has_existing_db = stat.S_ISREG(_dst.st_mode) and _dst.st_size > 0
+            except OSError:
+                has_existing_db = False
             with closing(open_readonly_sqlite_no_aux(canonical_db)) as ro_conn:
                 ro_conn.execute("BEGIN")
-                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(ro_conn, base_ts)
+                _m, _gh, _rec, fresh_db_addrs, schema_corrupt = _read_db_context(ro_conn, base_ts, require_core_tables=has_existing_db)
                 if schema_corrupt:
                     return False, ["db_schema_corrupt"], 0
                 prior_route_state, candidate_rows, _pc = _read_route_and_candidates(ro_conn, route)
@@ -462,6 +468,7 @@ def _promote_two_phase(
                             raise _PromotionAbortedError(["non_canonical_bus_db"])
                         reg_link, _w = _check_phase2_env(layout, route, bus_root, p2_ctx)
                         _check_proofs_fresh(route, verdicts, reg_link, _now_for_commit(base_ts, t0_mono, has_fixed_now), max_age_s=effective_max_age_s)
+                        verify_bounded_transactions_alive()
 
                     if publish_new_sqlite_atomic(bus_root, canonical_db, _init_new_db, pre_link_check=_pre_link_guard):
                         return True, [], 0
@@ -473,15 +480,21 @@ def _promote_two_phase(
             if cur_db_id is None or (phase1_db_id is not None and cur_db_id != phase1_db_id):
                 return False, ["non_canonical_bus_db"], 0
             try:
-                w_conn = open_existing_sqlite_no_pragma(canonical_db, busy_timeout_ms=2500)
+                w_conn, opened_db_id, opened_bus_id, open_valid = capture_sqlite_open_identities(canonical_db, lambda p: open_existing_sqlite_no_pragma(p, busy_timeout_ms=2500))
             except DbBusyError:
                 return False, ["db_busy"], 0
             except DbSchemaDataError:
                 return False, ["db_schema_corrupt"], 0
             except DbCorruptOrInvalidError:
                 return False, ["db_corrupt_or_invalid"], 0
+            except DbIdentityMismatchError:
+                return False, ["non_canonical_bus_db"], 0
             except DbReadonlyAuxError:
                 return False, ["db_readonly_aux_unavailable"], 0
+            if not open_valid or opened_db_id != cur_db_id or opened_bus_id != cur_bus_id:
+                try: w_conn.close()
+                except sqlite3.Error: pass
+                return False, ["non_canonical_bus_db"], 0
             try:
                 if not _verify_identities(canonical_db, cur_db_id, cur_bus_id):
                     return False, ["non_canonical_bus_db"], 0
@@ -522,6 +535,8 @@ def promote_codex_route_dispatcher(disp: Any, route: str, *, now: float | None =
     layout: StorageLayout = disp._layout
     bound_src, clf_cfg, bound_err = codex_host.resolve_bound_dispatcher_source(layout, clf, explicit_source)
     extra = [bound_err] if bound_err is not None else []
+    if not getattr(disp, "_schema_valid_on_open", True):
+        extra.append("db_schema_corrupt")
     ok, blockers, legacy_marked = _promote_two_phase(
         layout, route, disp.db_path, disp=disp, conn=conn, lock=disp._lock,
         expected_db_identity=expected_db_id, expected_bus_identity=expected_bus_id,

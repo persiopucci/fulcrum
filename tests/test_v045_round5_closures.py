@@ -342,15 +342,23 @@ def test_n4_n5_d4_and_bounded_transaction_lock(env: StorageLayout, monkeypatch: 
         assert cli_main(args) == 1
         assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
 
-    # N4b: AGY attempts=1.5 / +Inf / 1e308 latency -> db_schema_corrupt (never wake_state_corrupt / OverflowError / Infinity).
-    with sqlite3.connect(str(db_path)) as c:
-        c.execute("DELETE FROM dispatches")
-        c.execute("INSERT INTO dispatches(message_id,recipient,route,event_type,sender,correlation_id,hop,state,outcome_reason,attempts,persisted_at,created_at_epoch,expires_at_epoch,attempt_started_at) VALUES ('00000000-0000-4000-8000-000000000a01',?,'agy_gui','wake',?,'ca',1,'queued','',1.5,?,?,?,?)", (SENDER, SENDER, now, now, now + 3600, 1e308))
-        c.commit()
-    assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
-    assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
-    assert cli_main(["events", "dispatch-metrics", "--db", str(db_path)]) == 1
-    assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
+    # N4b: isolated single-fault rows: attempt_started_at=1e308, +Inf (9e999), and attempts=1.5 -> db_schema_corrupt.
+    for col_sql, val_sql in (("attempt_started_at", "1e308"), ("attempt_started_at", "9e999"), ("attempts", "1.5")):
+        with sqlite3.connect(str(db_path)) as c:
+            c.execute("DELETE FROM dispatches")
+            c.execute(
+                f"INSERT INTO dispatches(message_id,recipient,route,event_type,sender,correlation_id,hop,state,outcome_reason,attempts,persisted_at,created_at_epoch,expires_at_epoch,{col_sql}) "
+                f"VALUES ('00000000-0000-4000-8000-000000000a01',?,'agy_gui','wake',?,'ca',1,'queued','',0,?,?,?,{val_sql})"
+                if col_sql != "attempts"
+                else f"INSERT INTO dispatches(message_id,recipient,route,event_type,sender,correlation_id,hop,state,outcome_reason,attempts,persisted_at,created_at_epoch,expires_at_epoch) "
+                f"VALUES ('00000000-0000-4000-8000-000000000a01',?,'agy_gui','wake',?,'ca',1,'queued','',{val_sql},?,?,?)",
+                (SENDER, SENDER, now, now, now + 3600),
+            )
+            c.commit()
+        assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
+        assert cli_main(["events", "dispatch-metrics", "--db", str(db_path)]) == 1
+        assert json.loads(capsys.readouterr().out)["error"] == "db_schema_corrupt"
 
     # N4c: missing routes.updated_at column -> exit 1 db_schema_corrupt on readers.
     with sqlite3.connect(str(db_path)) as c:
@@ -363,18 +371,21 @@ def test_n4_n5_d4_and_bounded_transaction_lock(env: StorageLayout, monkeypatch: 
         c.execute("ALTER TABLE routes RENAME COLUMN updated_at_gone TO updated_at")
         c.commit()
 
-    # N5: fchmod PermissionError rolls back AGY promotion before COMMIT; EventDispatcher restores 0644 -> 0600.
+    # N5: child _FCHMOD_HELPER failure (rc=11) rolls back AGY promotion before COMMIT; mode stays 0644 & legacy.
     os.chmod(db_path, 0o644)
-    orig_fchmod = codex_io._fchmod_verified_inode
-    def _deny_db_fchmod(dfd: int, leaf: str, exp_dev: int, exp_ino: int, mode: int = 0o600) -> None:
-        if leaf == db_path.name and mode == 0o600:
-            raise codex_io.DbReadonlyAuxError("db_chmod_failed")
-        return orig_fchmod(dfd, leaf, exp_dev, exp_ino, mode)
-    monkeypatch.setattr(codex_io, "_fchmod_verified_inode", _deny_db_fchmod)
+    orig_run = subprocess.run
+    def _deny_fchmod_child(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and len(cmd) >= 4 and cmd[3] == codex_io._FCHMOD_HELPER:
+            return subprocess.CompletedProcess(cmd, 11)
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _deny_fchmod_child)
     assert cli_main(["events", "set-mode", "agy_gui", "active", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "db_readonly_aux_unavailable"
     assert pulses == []
-    monkeypatch.setattr(codex_io, "_fchmod_verified_inode", orig_fchmod)
+    assert (os.lstat(db_path).st_mode & 0o777) == 0o644
+    with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro:
+        assert ro.execute("SELECT mode FROM routes WHERE route = 'agy_gui'").fetchone()[0] == "legacy"
+    monkeypatch.setattr(subprocess, "run", orig_run)
     with EventDispatcher(db_path, layout=env) as disp:
         os.chmod(db_path, 0o644)
         disp.set_route_mode("agy_gui", "active")
