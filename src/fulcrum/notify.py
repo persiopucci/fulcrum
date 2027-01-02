@@ -418,6 +418,10 @@ def run_cycle(
             if runtime not in ("codex", "agy"):
                 if runtime != "grok":
                     out(f"skip {addr}: no wake backend for runtime '{runtime}'")
+                    if dirty():
+                        for m in msgs:
+                            _mark(state, m, now, "no-backend")
+                        changed = True
                 continue
             text = wake_text(addr, msgs)
             if dry_run:

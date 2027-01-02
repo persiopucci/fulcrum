@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from fulcrum.codex_guard import _reject_duplicate_keys
 from fulcrum.events_store import Tx
@@ -43,8 +45,33 @@ class NotifyHistory:
         return route in ("codex_local", "codex_remote", "grok") and (self.corrupt or mid in self.claimed)
 
 
-def read_notify_history(bus_root: Path) -> NotifyHistory:
+def _state_files_fingerprint(bus_root: Path) -> tuple[bool, tuple[tuple[str, tuple[int, int, int, int, int] | None], ...]]:
+    entries: list[tuple[str, tuple[int, int, int, int, int] | None]] = []
+    for directory in notify_state_dirs(bus_root):
+        state_path = directory / "state.json"
+        try:
+            st = os.lstat(state_path)
+        except FileNotFoundError:
+            entries.append((str(state_path), None))
+            continue
+        except OSError:
+            return False, ()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False, ()
+        entries.append((str(state_path), (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)))
+    return True, tuple(entries)
+
+
+def read_notify_history(bus_root: Path, *, cache: dict[str, Any] | None = None) -> NotifyHistory:
     """Recognize prior effects, including crash markers preceding an ambiguous send."""
+    cacheable = False
+    fp: tuple[tuple[str, tuple[int, int, int, int, int] | None], ...] = ()
+    if cache is not None:
+        cacheable, fp = _state_files_fingerprint(bus_root)
+        if cacheable and cache.get("notify_history_fp") == fp:
+            cached = cache.get("notify_history_val")
+            if isinstance(cached, NotifyHistory) and not cached.corrupt:
+                return cached
     claimed: set[str] = set()
     for directory in notify_state_dirs(bus_root):
         try:
@@ -58,7 +85,7 @@ def read_notify_history(bus_root: Path) -> NotifyHistory:
                     return NotifyHistory(frozenset(), True)
                 for mid, entry in entries.items():
                     if key == "notified" and isinstance(entry, dict) and entry.get("status") in (
-                        "seeded", "logged-only", "skipped",
+                        "seeded", "logged-only", "skipped", "no-backend",
                     ):
                         continue
                     if key == "failures" and isinstance(entry, dict) and entry.get("status") == "retry":
@@ -68,7 +95,11 @@ def read_notify_history(bus_root: Path) -> NotifyHistory:
             continue
         except (OSError, ValueError, RecursionError):
             return NotifyHistory(frozenset(), True)
-    return NotifyHistory(frozenset(claimed))
+    result = NotifyHistory(frozenset(claimed))
+    if cache is not None and cacheable and not result.corrupt:
+        cache["notify_history_fp"] = fp
+        cache["notify_history_val"] = result
+    return result
 
 
 def retain_legacy_rows(conn: sqlite3.Connection, lock: threading.RLock, history: NotifyHistory) -> None:

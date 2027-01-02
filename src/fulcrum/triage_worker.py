@@ -113,7 +113,7 @@ class TriageDaemon:
         backend: TriageBackend | None = None,
         initial_mode: TriageMode = "off",
         max_queue: int = 256,
-        poll_interval_s: float = 0.05,
+        poll_interval_s: float = 1.0,
     ) -> None:
         self.bus_root = bus_root
         is_arc = isinstance(backend, ArcTriageBackend)
@@ -130,7 +130,12 @@ class TriageDaemon:
         self._closed = False
         self._ctl_sock: socket.socket | None = None
         self._feed_sock: socket.socket | None = None
+        self._wake_r: int = -1
+        self._wake_w: int = -1
         try:
+            self._wake_r, self._wake_w = os.pipe()
+            os.set_blocking(self._wake_r, False)
+            os.set_blocking(self._wake_w, False)
             self._ctl_sock = _bind_unix_socket(self.ctl_path, socket.SOCK_STREAM)
             self._ctl_sock.listen(16)
             if initial_mode != "off":
@@ -141,6 +146,16 @@ class TriageDaemon:
         except Exception:
             self.close()
             raise
+
+    def signal_wake(self) -> None:
+        """Wake the blocking select() loop immediately (safe from signal handlers)."""
+        fd = self._wake_w
+        if fd < 0:
+            return
+        try:
+            os.write(fd, b"\x01")
+        except (BlockingIOError, OSError):
+            pass
 
     def _sync_feed_socket(self, mode: TriageMode) -> None:
         if mode == "off":
@@ -203,8 +218,20 @@ class TriageDaemon:
     def step(self, *, timeout_s: float | None = None) -> int:
         """Accept control commands, ingest buffered feed datagrams, and process one batch."""
         assert self._ctl_sock is not None
-        watch = [self._ctl_sock] + ([self._feed_sock] if self._feed_sock is not None else [])
+        watch: list[Any] = [self._ctl_sock]
+        if self._feed_sock is not None:
+            watch.append(self._feed_sock)
+        if self._wake_r >= 0:
+            watch.append(self._wake_r)
         rlist, _, _ = select.select(watch, [], [], self.poll_interval_s if timeout_s is None else timeout_s)
+        if self._wake_r >= 0 and self._wake_r in rlist:
+            while True:
+                try:
+                    data = os.read(self._wake_r, 64)
+                    if not data:
+                        break
+                except (BlockingIOError, OSError):
+                    break
         if self._ctl_sock in rlist:
             while True:
                 try:
@@ -242,6 +269,14 @@ class TriageDaemon:
             self.ctl_path.unlink(missing_ok=True)
         except OSError:
             pass
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                setattr(self, attr, -1)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def query_triage_ctl(bus_root: Path, req: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
@@ -360,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_sig(_signum: int, _frame: Any) -> None:
         stop.set()
+        if daemon is not None:
+            daemon.signal_wake()
 
     try:
         try:
