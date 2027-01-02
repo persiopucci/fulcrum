@@ -79,6 +79,9 @@ def scan(
     if not inbox.is_dir():
         return unread, finished, seen
     done = state["done"]
+    peers: dict[str, str] | None = None
+    peers_loaded = False
+    peers_failed = False
     for runtime_dir in sorted(inbox.iterdir()):
         if runtime_dir.is_symlink() or not runtime_dir.is_dir():
             continue
@@ -98,7 +101,16 @@ def scan(
                 except (OSError, ValueError, RecursionError):
                     continue
                 if env.get("type") == "bus.v1" or "signature" in env or "recipient_identity" in env:
-                    verified = verified_wake(root, mid, addr, now)
+                    if not peers_loaded:
+                        peers_loaded = True
+                        try:
+                            peers = active_peers(root)
+                        except (OSError, ValueError, RecursionError):
+                            peers = None
+                            peers_failed = True
+                    if peers_failed:
+                        continue
+                    verified = verified_wake(root, mid, addr, now, peers=peers, raw_env=env)
                     if verified is None:
                         continue
                     env = verified

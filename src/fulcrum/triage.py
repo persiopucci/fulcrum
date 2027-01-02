@@ -10,7 +10,9 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
+
+_STOP_SENTINEL: Final[object] = object()
 
 TriageMode = Literal["off", "observe", "suggest"]
 PriorityTier = Literal["urgent", "normal", "low"]
@@ -357,7 +359,7 @@ class TriageManager:
         self._mode: TriageMode = mode
         self._mode_epoch = 0
         self._backend: TriageBackend = backend or RuleTriageBackend()
-        self._queue: queue.Queue[TriageItem] = queue.Queue(maxsize=max(1, int(max_queue)))
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(1, int(max_queue)))
         self._breaker = breaker or CircuitBreaker()
         self._coalesce_s = max(0.0, _coerce_finite_float(coalesce_s, "coalesce_s"))
         self._inter_batch_s = max(0.0, _coerce_finite_float(inter_batch_s, "inter_batch_s"))
@@ -382,8 +384,14 @@ class TriageManager:
             if mode == "off":
                 while True:
                     try:
-                        self._queue.get_nowait()
+                        item = self._queue.get_nowait()
                     except queue.Empty:
+                        break
+                    if item is _STOP_SENTINEL:
+                        try:
+                            self._queue.put_nowait(_STOP_SENTINEL)
+                        except queue.Full:
+                            pass
                         break
                 self._results.clear()
 
@@ -452,12 +460,29 @@ class TriageManager:
         with self._lock:
             if self._worker is not None and self._worker.is_alive():
                 return
+            kept: list[TriageItem] = []
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not _STOP_SENTINEL:
+                    kept.append(item)
+            for item in kept:
+                try:
+                    self._queue.put_nowait(item)
+                except queue.Full:
+                    break
             self._stop.clear()
             self._worker = threading.Thread(target=self._run_loop, name="fulcrum-triage", daemon=True)
             self._worker.start()
 
     def stop(self, timeout_s: float = 2.0) -> None:
         self._stop.set()
+        try:
+            self._queue.put_nowait(_STOP_SENTINEL)
+        except queue.Full:
+            pass
         w = self._worker
         if w is not None and w.is_alive():
             w.join(timeout=timeout_s)
@@ -465,9 +490,11 @@ class TriageManager:
     def _run_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                first = self._queue.get(timeout=0.05)
+                first = self._queue.get(timeout=1.0)
             except queue.Empty:
                 continue
+            if first is _STOP_SENTINEL:
+                break
             with self._lock:
                 if self._mode == "off":
                     continue
@@ -476,13 +503,20 @@ class TriageManager:
                 self._stop.wait(self._coalesce_s)
                 if self._stop.is_set():
                     break
-            batch = [first]
+            batch: list[TriageItem] = [first]
+            stopping = False
             while len(batch) < 16:
                 try:
-                    batch.append(self._queue.get_nowait())
+                    nxt = self._queue.get_nowait()
                 except queue.Empty:
                     break
+                if nxt is _STOP_SENTINEL:
+                    stopping = True
+                    break
+                batch.append(nxt)
             self._store_validated(self._run_validated_batch(batch), epoch)
+            if stopping:
+                break
             if self._inter_batch_s > 0.0 and not self._stop.is_set():
                 self._stop.wait(self._inter_batch_s)
 

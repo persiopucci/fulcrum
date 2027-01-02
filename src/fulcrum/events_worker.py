@@ -208,8 +208,9 @@ def main(argv: list[str] | None = None) -> int:
         old_term = signal.signal(signal.SIGTERM, _on_signal)
         try:
             skip_cache: dict[str, Any] = {}
+            meta_cache: dict[str, Any] = {}
             while not stop.is_set():
-                recover_signed_inbox(bus, disp, skip_cache=skip_cache)
+                recover_signed_inbox(bus, disp, skip_cache=skip_cache, meta_cache=meta_cache)
                 while not stop.is_set() and disp.run_once(worker_id=f"events-{os.getpid()}", max_batch=64) > 0:
                     pass
                 if args.once or stop.is_set():

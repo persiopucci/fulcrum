@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -26,7 +27,7 @@ from fulcrum.notify_history import read_notify_history, retain_legacy_rows
 from fulcrum.notify_verify import read_envelope
 
 MAX_SKIP_CACHE_ENTRIES = 8192
-SAFETY_RESCAN_SECONDS = 300.0
+SAFETY_RESCAN_SECONDS = 1800.0
 SkipCacheKey = tuple[int, int, int, int, tuple[int, int, int, int] | None, str]
 SkipCacheEntry = tuple[SkipCacheKey, float, float | None]
 
@@ -54,12 +55,25 @@ def _ack_fingerprint(bus_root: Path, rt: str, sid: str, mid: str) -> tuple[int, 
         return None
 
 
+def _wake_dispatch_fingerprint(path: Path) -> tuple[bool, tuple[int, int, int, int, int] | None]:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False, None
+    return True, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
 def recover_signed_inbox(
     bus: Any,
     disp: EventDispatcher,
     *,
     now: float | None = None,
     skip_cache: dict[str, Any] | None = None,
+    meta_cache: dict[str, Any] | None = None,
     codex_classifier: Callable[[str], str] | None = None,
 ) -> int:
     """Reconcile any unread signed bus.v1 envelopes on disk not yet recorded in dispatch.sqlite3."""
@@ -70,7 +84,7 @@ def recover_signed_inbox(
     ts = time.time() if now is None else float(now)
     now_mono = time.monotonic()
     inbox_dir: Path = bus.layout.inbox_dir
-    history = read_notify_history(bus.root)
+    history = read_notify_history(bus.root, cache=meta_cache)
     assert disp.conn is not None
     retain_legacy_rows(disp.conn, disp._lock, history)
     if not inbox_dir.is_dir():
@@ -83,7 +97,21 @@ def recover_signed_inbox(
     effective_clf = codex_classifier if codex_classifier is not None else getattr(disp, "_codex_classifier", None)
     effective_policy = str(getattr(disp, "_codex_policy", "strict"))
     has_remote = disp.has_remote_submitter()
-    claimed_local = local_wake_claimed_ids_ro(bus.root / "wake-dispatch.json")
+    wake_path = bus.root / "wake-dispatch.json"
+    wake_cacheable = False
+    wake_fp: tuple[int, int, int, int, int] | None = None
+    claimed_local: set[tuple[str, str]] | None = None
+    if meta_cache is not None:
+        wake_cacheable, wake_fp = _wake_dispatch_fingerprint(wake_path)
+        if wake_cacheable and meta_cache.get("wake_dispatch_fp") == wake_fp:
+            cached_wake = meta_cache.get("wake_dispatch_val")
+            if isinstance(cached_wake, set) and not is_wake_state_corrupt(cached_wake):
+                claimed_local = cached_wake
+    if claimed_local is None:
+        claimed_local = local_wake_claimed_ids_ro(wake_path)
+        if meta_cache is not None and wake_cacheable and not is_wake_state_corrupt(claimed_local):
+            meta_cache["wake_dispatch_fp"] = wake_fp
+            meta_cache["wake_dispatch_val"] = claimed_local
     corrupt_wake = is_wake_state_corrupt(claimed_local)
     codex_kind_by_addr: dict[str, CodexTargetKind] = {}
     with disp._lock:

@@ -777,6 +777,9 @@ def main():
     runtime_approval.add_argument("runtime", choices=sorted(START_EVENTS))
     runtime_approval.add_argument("decision", choices=("allow", "deny"))
     actions.add_parser("peers")
+    prune = actions.add_parser("prune", help="Prune stale ephemeral agy/codex UUID peers and old start-notices")
+    prune.add_argument("--older-than-days", type=int, default=14, help="Age threshold in days (default: 14)")
+    prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without modifying state")
     actions.add_parser("bind")
     read_parser = actions.add_parser("read")
     read_parser.add_argument("--history", action="store_true")
@@ -820,6 +823,12 @@ def main():
         return
     if args.action == "runtime-status":
         print(json.dumps(runtime_status(bus, args.runtime)))
+        return
+    if args.action == "prune":
+        from fulcrum.bus_prune import prune_stale_sessions
+
+        result = prune_stale_sessions(bus, older_than_days=args.older_than_days, dry_run=args.dry_run)
+        print(json.dumps(result, indent=2, sort_keys=True))
         return
     if args.action == "runtime-approval":
         confirm(f"{args.decision.title()} automatic Fulcrum enrollment for future native {args.runtime} sessions?")

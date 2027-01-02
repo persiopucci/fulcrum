@@ -114,9 +114,21 @@ def active_peers(root: Path) -> dict[str, str]:
 
 
 def verified_wake(
-    bus_root: Path, mid: str, recipient: str, now: float, *, allow_broker: bool = False,
+    bus_root: Path,
+    mid: str,
+    recipient: str,
+    now: float,
+    *,
+    allow_broker: bool = False,
+    peers: dict[str, str] | None = None,
+    raw_env: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Verify the current envelope, both active identities, unread state and wake eligibility."""
+    """Verify envelope, identities, unread state and wake eligibility.
+
+    Callers at an effect gate (such as ``batch_still_eligible``) MUST omit
+    ``peers`` and ``raw_env`` so current disk state is re-read authoritatively.
+    Preloaded values are strictly for candidate-discovery scans.
+    """
     from fulcrum.bus import _CRYPTO_AVAILABLE, InvalidSignature, canonical, verify_delivery
 
     if not _CRYPTO_AVAILABLE or not _WAKE_UUID_RE.fullmatch(mid):
@@ -131,17 +143,17 @@ def verified_wake(
         else:
             return None
         inbox = bus_root.parent / "inbox"
-        raw = read_envelope(inbox, inbox / rel)
-        peers = active_peers(bus_root)
-        frame = verify_delivery(raw, recipient, mid, peers)
+        raw = raw_env if raw_env is not None else read_envelope(inbox, inbox / rel)
+        active = peers if peers is not None else active_peers(bus_root)
+        frame = verify_delivery(raw, recipient, mid, active)
         sender = canonical(frame["from"]["address"])
         hop = frame.get("hop", 1)
         if (
             raw.get("acked") is not False
             or raw.get("acked_at") is not None
             or sender == recipient
-            or frame["recipient_identity"] != peers[recipient]
-            or len(bytes.fromhex(peers[recipient])) != 32
+            or frame["recipient_identity"] != active[recipient]
+            or len(bytes.fromhex(active[recipient])) != 32
             or frame["notification_policy"] != "wake"
             or ("wake_owner" in frame and not (allow_broker and frame["wake_owner"] == "broker"))
             or not isinstance(frame["correlation_id"], str)
